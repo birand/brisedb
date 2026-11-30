@@ -1,10 +1,15 @@
 package brisedb
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 // helper: open a VolumeManager with a tiny rotation threshold.
@@ -35,6 +40,204 @@ func TestVolumeManager_WriteRead(t *testing.T) {
 		}
 		if string(got) != string(data) {
 			t.Errorf("want %q, got %q", data, got)
+		}
+	}
+}
+
+func TestVolumeReadRejectsAddressWithWrongSize(t *testing.T) {
+	vm := newTestVM(t, 0)
+	addr, err := vm.Write([]byte("value"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr.Size = 128 << 10
+	if _, err := vm.Read(addr); err == nil {
+		t.Fatal("volume read accepted a size different from the record header")
+	}
+}
+
+func TestKeyLengthLimitPreservesIndex(t *testing.T) {
+	_, session, cleanup := setupTestDB(t)
+	defer cleanup()
+	key := strings.Repeat("k", MaxKeyBytes)
+	if err := session.Set(key, "kept"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Set(key+"x", "rejected"); err == nil {
+		t.Fatal("accepted a key beyond the encoded length limit")
+	}
+	keys, err := session.Keys("*")
+	if err != nil || len(keys) != 1 || keys[0] != key {
+		t.Fatalf("index after rejected key: %d keys, error = %v", len(keys), err)
+	}
+}
+
+func TestReadBlobAtDoesNotCacheEntireBlob(t *testing.T) {
+	db, err := NewBriseDB(t.TempDir(), DBOptions{CacheSize: 2 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	session := db.NewSession()
+	payload := make([]byte, 1<<20)
+	copy(payload[len(payload)-4:], "tail")
+	if err := session.SetBlob("large", payload, 0); err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := session.GetBlobMeta("large")
+	if !ok {
+		t.Fatal("missing blob metadata")
+	}
+	got, err := session.ReadBlobAt(meta.Addr, int64(len(payload)-4), 100)
+	if err != nil || string(got) != "tail" {
+		t.Fatalf("range = %q, error = %v, want tail", got, err)
+	}
+	if stats := db.CacheStats(); stats.Entries != 0 {
+		t.Fatalf("partial read populated the full-blob cache: %+v", stats)
+	}
+}
+
+func TestStreamedBlobChecksumSurvivesCompactionAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	db, err := NewBriseDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	session := db.NewSession()
+	if err := session.SetBlobStream("stream", strings.NewReader("good"), 4, 0); err != nil {
+		t.Fatal(err)
+	}
+	before, ok := session.GetBlobMeta("stream")
+	if !ok || before.Addr.Checksum == 0 {
+		t.Fatal("missing checksum for streamed blob")
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "index.hash")); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := NewBriseDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	reader := recovered.NewSession()
+	after, ok := reader.GetBlobMeta("stream")
+	if !ok || before.Addr != after.Addr {
+		t.Fatalf("recovered address = %+v, want %+v", after.Addr, before.Addr)
+	}
+	if got, err := reader.ReadBlobAt(after.Addr, 0, -1); err != nil || string(got) != "good" {
+		t.Fatalf("recovered blob = %q, error = %v, want good", got, err)
+	}
+}
+
+func TestHashIndexReadsLegacyAndChecksummedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.hash")
+	old, err := openHashIndex(path, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := NeedleAddr{VolumeID: 1, Size: 4}
+	if err := old.Set("legacy", legacy, 0); err != nil {
+		old.Close()
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteAt([]byte(hiLegacyMagic+"\x01\x00\x00\x00"), 0)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := openHashIndex(path, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	checksummed := NeedleAddr{VolumeID: 1, Offset: 12, Size: 4, Checksum: 1}
+	if err := index.Set("new", checksummed, 0); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]NeedleAddr)
+	err = index.ForEach(time.Now(), func(key string, addr NeedleAddr, _ int64) bool {
+		got[key] = addr
+		return true
+	})
+	if err != nil || len(got) != 2 || got["legacy"] != legacy || got["new"] != checksummed {
+		t.Fatalf("mixed index = %+v, error = %v", got, err)
+	}
+}
+
+func TestVolume_FailedStreamPreservesAppendPosition(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "volume.data")
+	v, err := openVolume(0, dir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { v.close() }()
+
+	first, err := v.write([]byte("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOffset := v.size()
+	interrupted := errors.New("upload interrupted")
+	for _, tc := range []struct {
+		name string
+		r    io.Reader
+		size int64
+	}{
+		{"short stream", strings.NewReader("blob"), 6},
+		{"long stream", strings.NewReader("blob"), 2},
+		{"negative size", strings.NewReader("blob"), -1},
+		{"reader error", io.MultiReader(strings.NewReader("blob"), iotest.ErrReader(interrupted)), 6},
+	} {
+		if _, err := v.writeStream(tc.r, tc.size); err == nil {
+			t.Fatalf("writeStream accepted %s", tc.name)
+		}
+		info, err := v.f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if uint64(info.Size()) != wantOffset {
+			t.Fatalf("after %s, file size = %d, want %d", tc.name, info.Size(), wantOffset)
+		}
+	}
+
+	next, err := v.writeStream(strings.NewReader("next"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Offset != wantOffset {
+		t.Fatalf("next record offset = %d, want %d", next.Offset, wantOffset)
+	}
+	if err := v.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openVolume(0, dir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+	for _, record := range []struct {
+		addr NeedleAddr
+		want string
+	}{{first, "first"}, {next, "next"}} {
+		got, err := reopened.read(record.addr)
+		if err != nil || string(got) != record.want {
+			t.Fatalf("reopened read at %d = %q, %v; want %q", record.addr.Offset, got, err, record.want)
 		}
 	}
 }

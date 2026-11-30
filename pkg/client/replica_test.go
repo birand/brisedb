@@ -1,14 +1,95 @@
 package client_test
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
 )
+
+func TestReplication_BinaryBlobSnapshotAndLiveHTTPUpload(t *testing.T) {
+	primaryAddr, primary := startPrimary(t)
+	httpServer := httptest.NewServer(blobserver.New(primary, nil).Handler())
+	defer httpServer.Close()
+	put := func(key string, data []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPut, httpServer.URL+"/v1/blobs/"+key+"?ttl=1h", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := httpServer.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload %s: HTTP %d: %s", key, resp.StatusCode, body)
+		}
+	}
+
+	snapshot := []byte{0xff, 0, 0x80, '\n'}
+	put("snapshot", snapshot)
+	replica, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	conn, err := client.DialReplica(primaryAddr, replica.ApplyReplicationEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	assertBlob := func(key string, want []byte) {
+		t.Helper()
+		primaryMeta, primaryOK := primary.NewSession().GetBlobMeta(key)
+		session := replica.NewSession()
+		meta, ok := session.GetBlobMeta(key)
+		if !primaryOK || !ok || meta.ExpiresAt != primaryMeta.ExpiresAt {
+			t.Fatalf("%s expiry = %d, present = %t; primary expiry = %d, present = %t",
+				key, meta.ExpiresAt, ok, primaryMeta.ExpiresAt, primaryOK)
+		}
+		got, err := session.ReadBlobAt(meta.Addr, 0, -1)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s = %x, error = %v; want %x", key, got, err, want)
+		}
+	}
+	assertBlob("snapshot", snapshot)
+
+	live := []byte{0xc0, 0xaf, 0, '\r', '\n', 0xfe}
+	put("live", live)
+	applied := errors.New("live entry applied")
+	done := make(chan error, 1)
+	go func() {
+		done <- conn.Stream(func(entry []byte) error {
+			if err := replica.ApplyReplicationEntry(entry); err != nil {
+				return err
+			}
+			return applied
+		})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, applied) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		conn.Close()
+		<-done
+		t.Fatal("streamed HTTP upload did not reach the replica")
+	}
+	assertBlob("live", live)
+}
 
 func startPrimary(t *testing.T) (string, *brisedb.BriseDB) {
 	t.Helper()

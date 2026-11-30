@@ -73,53 +73,39 @@ func (s *Session) CommitTransaction() error {
 		sets = append(sets, pendingSet{key, value, addr, expiresAt})
 	}
 
-	// Lock only the shards we need, in sorted order.
+	// Keep affected shards locked through WAL submission and replication fanout
+	// so a later write to any of these keys cannot overtake this commit.
 	idxs := s.db.mu.lockShards(allKeys)
+	defer s.db.mu.unlockShards(idxs)
 
+	ops := make([]walEntry, 0, len(allKeys))
 	for _, ps := range sets {
-		si := shardIndex(ps.key)
-		if ps.expiresAt > 0 {
-			s.db.expiry[si][ps.key] = time.Unix(0, ps.expiresAt)
-		} else {
-			delete(s.db.expiry[si], ps.key)
-		}
-		if err := s.db.hindex.Set(ps.key, ps.addr, ps.expiresAt); err != nil {
-			s.db.mu.unlockShards(idxs)
-			return fmt.Errorf("commit: update index: %w", err)
-		}
+		ops = append(ops, walSet(ps.key, ps.addr, ps.expiresAt))
 	}
 
 	for key := range active.deleted {
-		si := shardIndex(key)
-		if _, _, ok := s.db.hindex.Get(key); ok {
-			if err := s.db.hindex.Delete(key); err != nil {
-				s.db.mu.unlockShards(idxs)
-				return fmt.Errorf("commit: delete index: %w", err)
-			}
-		}
-		delete(s.db.expiry[si], key)
+		ops = append(ops, walEntry{Type: "DELETE", Key: key})
 	}
 
-	s.db.mu.unlockShards(idxs)
-
-	// WAL writes are serialised by walMu inside writeWAL.
-	for _, ps := range sets {
-		if err := s.db.writeWAL(walEntry{
-			Type:      "SET",
-			Key:       ps.key,
-			VolumeID:  ps.addr.VolumeID,
-			Offset:    ps.addr.Offset,
-			Size:      ps.addr.Size,
-			ExpiresAt: ps.expiresAt,
+	if len(ops) > 0 {
+		if err := s.db.hindex.applyBatch(ops, func() error {
+			return s.db.writeWAL(walEntry{Type: "BATCH", Entries: ops})
 		}); err != nil {
-			return err
+			return fmt.Errorf("commit: %w", err)
 		}
+	}
+	for _, op := range ops {
+		si := shardIndex(op.Key)
+		if op.ExpiresAt > 0 {
+			s.db.expiry[si][op.Key] = time.Unix(0, op.ExpiresAt)
+		} else {
+			delete(s.db.expiry[si], op.Key)
+		}
+	}
+	for _, ps := range sets {
 		s.fanoutSet(ps.key, ps.value, ps.expiresAt)
 	}
 	for key := range active.deleted {
-		if err := s.db.writeWAL(walEntry{Type: "DELETE", Key: key}); err != nil {
-			return err
-		}
 		s.fanoutDelete(key)
 	}
 
@@ -173,6 +159,9 @@ func (s *Session) Get(key string) (string, bool) {
 
 // Set assigns value to key, clearing any existing TTL.
 func (s *Session) Set(key, value string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	active := s.transactions.Peek()
 	if active != nil {
 		delete(active.deleted, key)
@@ -187,20 +176,13 @@ func (s *Session) Set(key, value string) error {
 	}
 
 	s.db.mu.Lock(key)
+	defer s.db.mu.Unlock(key)
 	if err := s.db.hindex.Set(key, addr, 0); err != nil {
-		s.db.mu.Unlock(key)
 		return fmt.Errorf("set: update index: %w", err)
 	}
 	delete(s.db.expiry[shardIndex(key)], key)
-	s.db.mu.Unlock(key)
 
-	if err := s.db.writeWAL(walEntry{
-		Type:     "SET",
-		Key:      key,
-		VolumeID: addr.VolumeID,
-		Offset:   addr.Offset,
-		Size:     addr.Size,
-	}); err != nil {
+	if err := s.db.writeWAL(walSet(key, addr, 0)); err != nil {
 		return err
 	}
 	s.fanoutSet(key, value, 0)
@@ -209,6 +191,9 @@ func (s *Session) Set(key, value string) error {
 
 // SetEX assigns value to key with a TTL.
 func (s *Session) SetEX(key, value string, ttl time.Duration) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	if ttl <= 0 {
 		return fmt.Errorf("TTL must be positive")
 	}
@@ -228,21 +213,13 @@ func (s *Session) SetEX(key, value string, ttl time.Duration) error {
 	}
 
 	s.db.mu.Lock(key)
+	defer s.db.mu.Unlock(key)
 	if err := s.db.hindex.Set(key, addr, exp.UnixNano()); err != nil {
-		s.db.mu.Unlock(key)
 		return fmt.Errorf("setex: update index: %w", err)
 	}
 	s.db.expiry[shardIndex(key)][key] = exp
-	s.db.mu.Unlock(key)
 
-	if err := s.db.writeWAL(walEntry{
-		Type:      "SET",
-		Key:       key,
-		VolumeID:  addr.VolumeID,
-		Offset:    addr.Offset,
-		Size:      addr.Size,
-		ExpiresAt: exp.UnixNano(),
-	}); err != nil {
+	if err := s.db.writeWAL(walSet(key, addr, exp.UnixNano())); err != nil {
 		return err
 	}
 	s.fanoutSet(key, value, exp.UnixNano())
@@ -265,6 +242,9 @@ type BlobMeta struct {
 // Any active transaction is ignored — this is always an immediate commit.
 // ttl <= 0 means no expiry.
 func (s *Session) SetBlob(key string, data []byte, ttl time.Duration) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	var exp time.Time
 	if ttl > 0 {
 		exp = time.Now().Add(ttl)
@@ -279,6 +259,7 @@ func (s *Session) SetBlob(key string, data []byte, ttl time.Duration) error {
 	si := shardIndex(key)
 
 	s.db.mu.Lock(key)
+	defer s.db.mu.Unlock(key)
 	if !exp.IsZero() {
 		expiresAt = exp.UnixNano()
 		s.db.expiry[si][key] = exp
@@ -286,19 +267,10 @@ func (s *Session) SetBlob(key string, data []byte, ttl time.Duration) error {
 		delete(s.db.expiry[si], key)
 	}
 	if err := s.db.hindex.Set(key, addr, expiresAt); err != nil {
-		s.db.mu.Unlock(key)
 		return fmt.Errorf("setblob: update index: %w", err)
 	}
-	s.db.mu.Unlock(key)
 
-	if err := s.db.writeWAL(walEntry{
-		Type:      "SET",
-		Key:       key,
-		VolumeID:  addr.VolumeID,
-		Offset:    addr.Offset,
-		Size:      addr.Size,
-		ExpiresAt: expiresAt,
-	}); err != nil {
+	if err := s.db.writeWAL(walSet(key, addr, expiresAt)); err != nil {
 		return err
 	}
 	s.fanoutSet(key, string(data), expiresAt)
@@ -311,6 +283,9 @@ func (s *Session) SetBlob(key string, data []byte, ttl time.Duration) error {
 // Any active transaction is ignored — this is always an immediate commit.
 // ttl <= 0 means no expiry.
 func (s *Session) SetBlobStream(key string, r io.Reader, size int64, ttl time.Duration) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	var exp time.Time
 	if ttl > 0 {
 		exp = time.Now().Add(ttl)
@@ -325,6 +300,17 @@ func (s *Session) SetBlobStream(key string, r io.Reader, size int64, ttl time.Du
 	si := shardIndex(key)
 
 	s.db.mu.Lock(key)
+	defer s.db.mu.Unlock(key)
+	// Snapshot registration takes the same shard locks, so a replica that
+	// registers after this check will see the committed blob in its snapshot.
+	var replicaData []byte
+	replicate := s.db.replication.count() > 0
+	if replicate {
+		replicaData, err = s.db.volumes.Read(addr)
+		if err != nil {
+			return fmt.Errorf("setblobstream: read blob for replication: %w", err)
+		}
+	}
 	if !exp.IsZero() {
 		expiresAt = exp.UnixNano()
 		s.db.expiry[si][key] = exp
@@ -332,20 +318,14 @@ func (s *Session) SetBlobStream(key string, r io.Reader, size int64, ttl time.Du
 		delete(s.db.expiry[si], key)
 	}
 	if err := s.db.hindex.Set(key, addr, expiresAt); err != nil {
-		s.db.mu.Unlock(key)
 		return fmt.Errorf("setblobstream: update index: %w", err)
 	}
-	s.db.mu.Unlock(key)
 
-	if err := s.db.writeWAL(walEntry{
-		Type:      "SET",
-		Key:       key,
-		VolumeID:  addr.VolumeID,
-		Offset:    addr.Offset,
-		Size:      addr.Size,
-		ExpiresAt: expiresAt,
-	}); err != nil {
+	if err := s.db.writeWAL(walSet(key, addr, expiresAt)); err != nil {
 		return err
+	}
+	if replicate {
+		s.fanoutSet(key, string(replicaData), expiresAt)
 	}
 	return nil
 }
@@ -366,27 +346,30 @@ func (s *Session) GetBlobMeta(key string) (BlobMeta, bool) {
 	return BlobMeta{Addr: addr, ExpiresAt: expiresAt}, true
 }
 
-// ReadBlobAt reads Size bytes from addr, returning a sub-slice [start, start+length).
-// Used by the HTTP blob server to serve Range requests without loading the full blob.
-// start and length are clamped to the actual data bounds.
+// ReadBlobAt reads a range from addr. Negative length means read to the end.
+// A range extending past the end is clamped to the blob size.
 func (s *Session) ReadBlobAt(addr NeedleAddr, start, length int64) ([]byte, error) {
-	data, err := s.db.volumes.Read(addr)
-	if err != nil {
-		return nil, err
+	if start < 0 {
+		return nil, fmt.Errorf("negative blob range start")
 	}
-	n := int64(len(data))
-	if start >= n {
+	if start == 0 && length < 0 {
+		return s.db.volumes.Read(addr)
+	}
+	if uint64(start) >= addr.Size {
 		return []byte{}, nil
 	}
-	end := start + length
-	if end > n || length < 0 {
-		end = n
+	size := addr.Size - uint64(start)
+	if length >= 0 {
+		size = min(size, uint64(length))
 	}
-	return data[start:end], nil
+	return s.db.volumes.readRange(addr, uint64(start), size)
 }
 
 // Delete removes key from the store.
 func (s *Session) Delete(key string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	active := s.transactions.Peek()
 	if active != nil {
 		delete(active.store, key)
@@ -396,15 +379,14 @@ func (s *Session) Delete(key string) error {
 	}
 
 	s.db.mu.Lock(key)
+	defer s.db.mu.Unlock(key)
 	_, _, exists := s.db.hindex.Get(key)
 	if exists {
 		if err := s.db.hindex.Delete(key); err != nil {
-			s.db.mu.Unlock(key)
 			return fmt.Errorf("delete: update index: %w", err)
 		}
 		delete(s.db.expiry[shardIndex(key)], key)
 	}
-	s.db.mu.Unlock(key)
 
 	if !exists {
 		return nil
@@ -458,11 +440,25 @@ func (s *Session) TTL(key string) int64 {
 // Persist removes the TTL from key.
 // Returns true if the key existed and had a TTL.
 func (s *Session) Persist(key string) bool {
+	removed, _ := s.PersistWithError(key)
+	return removed
+}
+
+// PersistWithError removes the TTL and reports any storage error.
+func (s *Session) PersistWithError(key string) (bool, error) {
 	active := s.transactions.Peek()
-	if active != nil {
-		if _, ok := active.store[key]; ok {
+	for tx := active; tx != nil; tx = tx.next {
+		if tx.deleted[key] {
+			return false, nil
+		}
+		if value, ok := tx.store[key]; ok {
+			exp := tx.expiry[key]
+			if exp.IsZero() || !time.Now().Before(exp) {
+				return false, nil
+			}
+			active.store[key] = value
 			active.expiry[key] = time.Time{}
-			return true
+			return true, nil
 		}
 	}
 
@@ -470,12 +466,38 @@ func (s *Session) Persist(key string) bool {
 	defer s.db.mu.Unlock(key)
 
 	addr, expiresAt, ok := s.db.hindex.Get(key)
-	if !ok || expiresAt == 0 {
-		return false
+	if !ok || expiresAt == 0 || !time.Now().Before(time.Unix(0, expiresAt)) {
+		return false, nil
 	}
-	s.db.hindex.Set(key, addr, 0) //nolint:errcheck
+
+	// A live SET carries the value so a delayed replica can restore a key
+	// whose original TTL it has already expired.
+	replicate := active == nil && s.db.replication.count() > 0
+	var data []byte
+	if active != nil || replicate {
+		var err error
+		data, err = s.db.volumes.Read(addr)
+		if err != nil {
+			return false, fmt.Errorf("persist: read value: %w", err)
+		}
+	}
+	if active != nil {
+		active.store[key] = string(data)
+		active.expiry[key] = time.Time{}
+		return true, nil
+	}
+
+	op := walSet(key, addr, 0)
+	if err := s.db.hindex.applyBatch([]walEntry{op}, func() error {
+		return s.db.enqueueWAL(op, true)
+	}); err != nil {
+		return false, fmt.Errorf("persist: %w", err)
+	}
 	delete(s.db.expiry[shardIndex(key)], key)
-	return true
+	if replicate {
+		s.fanoutSet(key, string(data), 0)
+	}
+	return true, nil
 }
 
 // Count returns the number of keys whose value equals value.
@@ -539,12 +561,15 @@ func (s *Session) Keys(pattern string) ([]string, error) {
 	}
 
 	var result []string
-	s.db.hindex.ForEach(time.Now(), func(key string, _ NeedleAddr, _ int64) bool { //nolint:errcheck
+	err := s.db.hindex.ForEach(time.Now(), func(key string, _ NeedleAddr, _ int64) bool {
 		if matchGlob(pattern, key) {
 			result = append(result, key)
 		}
 		return true
 	})
+	if err != nil {
+		return nil, err
+	}
 	sort.Strings(result)
 	return result, nil
 }
@@ -552,9 +577,13 @@ func (s *Session) Keys(pattern string) ([]string, error) {
 // Scan returns a paginated batch of committed keys starting at cursor.
 // When the returned nextCursor is 0, iteration is complete.
 func (s *Session) Scan(cursor, count int) (nextCursor int, keys []string) {
+	if cursor < 0 {
+		return 0, nil
+	}
 	if count <= 0 {
 		count = 10
 	}
+	count = min(count, MaxScanCount)
 
 	var all []string
 	s.db.hindex.ForEach(time.Now(), func(key string, _ NeedleAddr, _ int64) bool { //nolint:errcheck
@@ -566,12 +595,15 @@ func (s *Session) Scan(cursor, count int) (nextCursor int, keys []string) {
 	if cursor >= len(all) {
 		return 0, nil
 	}
-	end := cursor + count
-	if end >= len(all) {
+	if count >= len(all)-cursor {
 		return 0, all[cursor:]
 	}
+	end := cursor + count
 	return end, all[cursor:end]
 }
+
+// MaxScanCount bounds the number of keys returned in a SCAN page.
+const MaxScanCount = 10_000
 
 // ------------------------------------------------------------------ //
 // Replication helpers (called with mu held)
@@ -579,7 +611,7 @@ func (s *Session) Scan(cursor, count int) (nextCursor int, keys []string) {
 
 // fanoutSet sends a SET entry (with value) to connected replicas.
 func (s *Session) fanoutSet(key, value string, expiresAt int64) {
-	op := walEntry{Type: "SET", Key: key, Value: value, ExpiresAt: expiresAt}
+	op := replicationSet(key, value, expiresAt)
 	data, _ := json.Marshal(op)
 	s.db.replication.fanout(data)
 }

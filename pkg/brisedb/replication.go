@@ -3,21 +3,26 @@ package brisedb
 import "sync"
 
 // replicationManager fans WAL entries out to connected replicas.
-// Each replica has a buffered channel; if the buffer is full the entry
-// is dropped and the replica will be disconnected on the next write failure.
+// A replica that cannot keep up is removed and signaled to disconnect.
 type replicationManager struct {
 	mu       sync.Mutex
-	replicas map[chan []byte]struct{}
+	replicas map[chan []byte]chan struct{}
 }
 
 func newReplicationManager() *replicationManager {
-	return &replicationManager{replicas: make(map[chan []byte]struct{})}
+	return &replicationManager{replicas: make(map[chan []byte]chan struct{})}
 }
 
-func (rm *replicationManager) Register(ch chan []byte) {
+// Register returns a signal that closes if this replica falls behind.
+func (rm *replicationManager) Register(ch chan []byte) <-chan struct{} {
 	rm.mu.Lock()
-	rm.replicas[ch] = struct{}{}
-	rm.mu.Unlock()
+	defer rm.mu.Unlock()
+	stale, ok := rm.replicas[ch]
+	if !ok {
+		stale = make(chan struct{})
+		rm.replicas[ch] = stale
+	}
+	return stale
 }
 
 func (rm *replicationManager) Unregister(ch chan []byte) {
@@ -29,15 +34,15 @@ func (rm *replicationManager) Unregister(ch chan []byte) {
 func (rm *replicationManager) fanout(data []byte) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	for ch := range rm.replicas {
+	for ch, stale := range rm.replicas {
 		// Make a copy so each replica gets its own slice.
 		buf := make([]byte, len(data))
 		copy(buf, data)
 		select {
 		case ch <- buf:
 		default:
-			// Replica too slow — entry dropped; replica will desync and
-			// will be removed when the next write to its conn fails.
+			delete(rm.replicas, ch)
+			close(stale)
 		}
 	}
 }

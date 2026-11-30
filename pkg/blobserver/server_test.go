@@ -11,6 +11,7 @@ import (
 
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
+	"github.com/birand/brisedb/pkg/volumeserver"
 )
 
 func newTestServer(t *testing.T) (*httptest.Server, *brisedb.BriseDB) {
@@ -51,6 +52,97 @@ func TestBlob_PutGet(t *testing.T) {
 	got, _ := io.ReadAll(resp.Body)
 	if !bytes.Equal(got, body) {
 		t.Errorf("GET body: want %q, got %q", body, got)
+	}
+}
+
+func TestBlob_FullDownloadDoesNotPopulateCache(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir(), brisedb.DBOptions{CacheSize: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	server := httptest.NewServer(blobserver.New(db, nil).Handler())
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte{0xff, 0, 0x80, 0x42}, 1<<18)
+	if err := db.NewSession().SetBlob("large", payload, 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Get(server.URL + "/v1/blobs/large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) {
+		t.Fatalf("download status = %d, length = %d", resp.StatusCode, resp.ContentLength)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("download got %d bytes, error = %v, want %d matching bytes", len(data), err, len(payload))
+	}
+	if stats := db.CacheStats(); stats.Entries != 0 {
+		t.Fatalf("download populated the full-blob cache: %+v", stats)
+	}
+}
+
+func TestBlob_UploadLimitPreservesExistingBlob(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ts := httptest.NewServer(blobserver.NewWithOptions(db, nil, blobserver.Options{MaxUploadBytes: 4}).Handler())
+	defer ts.Close()
+
+	put := func(data string, chunked bool) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPut, ts.URL+"/v1/blobs/key", strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chunked {
+			req.ContentLength = -1
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, chunked := range []bool{false, true} {
+		if got := put("kept", chunked); got != http.StatusCreated {
+			t.Fatalf("upload at the limit, chunked=%t: status = %d", chunked, got)
+		}
+		if got := put("over!", chunked); got != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized upload, chunked=%t: status = %d", chunked, got)
+		}
+		if got, ok := db.NewSession().Get("key"); !ok || got != "kept" {
+			t.Fatalf("after oversized upload, chunked=%t: value = %q, present = %t", chunked, got, ok)
+		}
+	}
+}
+
+func TestBlob_RemoteUploadLimitReturns413(t *testing.T) {
+	remote := httptest.NewServer(volumeserver.NewWithOptions(
+		&volumeserver.FuncBackend{}, nil, volumeserver.Options{MaxUploadBytes: 3},
+	).Handler())
+	defer remote.Close()
+	db, err := brisedb.NewBriseDB(t.TempDir(), brisedb.DBOptions{
+		VolumeServers: []string{remote.URL}, ReplicationFactor: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/v1/blobs/key", strings.NewReader("over"))
+	blobserver.New(db, nil).Handler().ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("remote limit status = %d, body = %s", recorder.Code, recorder.Body)
+	}
+	if _, ok := db.NewSession().GetBlobMeta("key"); ok {
+		t.Fatal("a rejected replicated upload was published")
 	}
 }
 
@@ -103,7 +195,14 @@ func TestBlob_RangeRequest(t *testing.T) {
 
 	body := []byte("0123456789abcdef")
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/blobs/rangekey", bytes.NewReader(body))
-	http.DefaultClient.Do(req)
+	put, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put.Body.Close()
+	if put.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT status = %d", put.StatusCode)
+	}
 
 	// Request bytes 4-7 (inclusive)
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/blobs/rangekey", nil)
@@ -116,9 +215,32 @@ func TestBlob_RangeRequest(t *testing.T) {
 	if resp.StatusCode != http.StatusPartialContent {
 		t.Fatalf("Range status: want 206, got %d", resp.StatusCode)
 	}
+	if got := resp.Header.Get("Content-Range"); got != "bytes 4-7/16" {
+		t.Fatalf("Content-Range = %q", got)
+	}
 	got, _ := io.ReadAll(resp.Body)
 	if string(got) != "4567" {
 		t.Errorf("Range body: want %q, got %q", "4567", got)
+	}
+}
+
+func TestBlob_RangeOnEmptyBlob(t *testing.T) {
+	ts, db := newTestServer(t)
+	if err := db.NewSession().SetBlob("empty", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/blobs/empty", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=-1")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Range"); resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || got != "bytes */0" {
+		t.Fatalf("empty range status = %d, Content-Range = %q", resp.StatusCode, got)
 	}
 }
 
@@ -127,10 +249,16 @@ func TestBlob_TTL(t *testing.T) {
 
 	body := []byte("expires soon")
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/blobs/ttlkey?ttl=1h", bytes.NewReader(body))
-	resp, _ := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 
-	resp, _ = http.Get(ts.URL + "/v1/blobs/ttlkey")
+	resp, err = http.Get(ts.URL + "/v1/blobs/ttlkey")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET with TTL: want 200, got %d", resp.StatusCode)
@@ -170,6 +298,22 @@ func TestKeys_Endpoint(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&result)
 	if result.Count != 2 {
 		t.Errorf("keys b*: want 2, got %d (%v)", result.Count, result.Keys)
+	}
+}
+
+func TestScanRejectsInvalidPagination(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	handler := blobserver.New(db, nil).Handler()
+	for _, query := range []string{"cursor=-1", "count=10001", "count=bad"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/scan?"+query, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("query %q: status = %d, want 400", query, w.Code)
+		}
 	}
 }
 

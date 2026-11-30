@@ -3,11 +3,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
@@ -21,52 +25,115 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-
-	db, err := brisedb.NewBriseDB(*dataDir)
-	if err != nil {
-		logger.Error("failed to open replica database", "error", err)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if err := runReplica(ctx, *primary, *addr, *dataDir, logger); err != nil {
+		logger.Error("replica stopped", "error", err)
 		os.Exit(1)
+	}
+}
+
+func runReplica(ctx context.Context, primary, addr, dataDir string, logger *slog.Logger) error {
+	db, err := brisedb.NewBriseDB(dataDir)
+	if err != nil {
+		return fmt.Errorf("open replica database: %w", err)
 	}
 	defer db.Close()
 
-	logger.Info("connecting to primary", "primary", *primary)
+	for ctx.Err() == nil {
+		logger.Info("connecting to primary", "primary", primary)
+		rc, err := syncReplica(ctx, primary, db)
+		if err == nil {
+			srv, listenErr := server.New(db, addr)
+			if listenErr != nil {
+				rc.Close()
+				return fmt.Errorf("listen for replica clients: %w", listenErr)
+			}
+			srv.ReadOnly = true
+			logger.Info("replica listening", "addr", srv.Addr())
+			err = serveReplica(ctx, srv, rc, db.ApplyReplicationEntry)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		logger.Warn("replica disconnected; retrying", "error", err)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+	return nil
+}
 
-	rc, err := client.DialReplica(*primary, func(entry []byte) error {
-		return db.ApplyReplicationEntry(entry)
+func syncReplica(ctx context.Context, primary string, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
+	session := db.NewSession()
+	keys, err := session.Keys("*")
+	if err != nil {
+		return nil, fmt.Errorf("list current replica keys: %w", err)
+	}
+	missing := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		missing[key] = struct{}{}
+	}
+
+	rc, err := client.DialReplicaContext(ctx, primary, func(entry []byte) error {
+		var metadata struct {
+			Type string
+			Key  string
+		}
+		if err := json.Unmarshal(entry, &metadata); err != nil {
+			return err
+		}
+		if metadata.Type != "SET" {
+			return fmt.Errorf("unexpected %q in replica snapshot", metadata.Type)
+		}
+		if err := db.ApplyReplicationEntry(entry); err != nil {
+			return err
+		}
+		delete(missing, metadata.Key)
+		return nil
 	})
 	if err != nil {
-		logger.Error("failed to connect to primary", "error", err)
-		os.Exit(1)
+		return nil, err
 	}
-	defer rc.Close()
-
-	logger.Info("snapshot applied, streaming live entries")
-
-	// Stream live entries in the background.
-	go func() {
-		if err := rc.Stream(func(entry []byte) error {
-			return db.ApplyReplicationEntry(entry)
-		}); err != nil {
-			logger.Warn("replication stream ended", "error", err)
+	// Only a completed snapshot proves that an existing key was removed.
+	for key := range missing {
+		if err := session.Delete(key); err != nil {
+			rc.Close()
+			return nil, fmt.Errorf("remove key %q absent from snapshot: %w", key, err)
 		}
-	}()
-
-	srv, err := server.New(db, *addr)
-	if err != nil {
-		logger.Error("failed to start replica server", "error", err)
-		os.Exit(1)
 	}
-	srv.ReadOnly = true
+	return rc, nil
+}
 
-	logger.Info("replica listening", "addr", srv.Addr())
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+func serveReplica(ctx context.Context, srv *server.Server, rc *client.ReplicaConn, apply func([]byte) error) error {
+	defer rc.Close()
+	streamDone := make(chan error, 1)
 	go func() {
-		<-sigCh
-		logger.Info("shutting down replica")
-		srv.Shutdown()
+		streamDone <- rc.Stream(apply)
+	}()
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Start()
 	}()
 
-	srv.Start()
+	select {
+	case err := <-streamDone:
+		srv.Shutdown()
+		<-serverDone
+		return fmt.Errorf("replication stream ended: %w", err)
+	case err := <-serverDone:
+		srv.Shutdown()
+		rc.Close()
+		<-streamDone
+		return err
+	case <-ctx.Done():
+		shutdownErr := srv.Shutdown()
+		rc.Close()
+		<-streamDone
+		<-serverDone
+		return shutdownErr
+	}
 }

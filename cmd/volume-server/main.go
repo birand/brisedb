@@ -9,6 +9,7 @@ package main
 
 import (
 	"flag"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -21,9 +22,14 @@ func main() {
 	addr := flag.String("addr", ":8081", "HTTP listen address")
 	dataFlag := flag.String("data", "vol-data", "comma-separated list of drive directories")
 	maxSize := flag.Uint64("max-size", 0, "max volume file size in bytes (0 = 2 GiB)")
+	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP upload limit in bytes (0 = unlimited)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if *maxUpload < 0 {
+		log.Error("max upload bytes must be non-negative")
+		os.Exit(1)
+	}
 
 	drives := strings.Split(*dataFlag, ",")
 	for i, d := range drives {
@@ -55,6 +61,17 @@ func main() {
 		ReadFn: func(volID uint32, offset, size uint64) ([]byte, error) {
 			return vm.Read(brisedb.NeedleAddr{VolumeID: volID, Offset: offset, Size: size})
 		},
+		ReadRangeFn: func(volID uint32, offset, size, start, length uint64) ([]byte, error) {
+			return vm.ReadRange(brisedb.NeedleAddr{VolumeID: volID, Offset: offset, Size: size}, start, length)
+		},
+		OpenBlobFn: func(volID uint32, offset, size uint64) (io.ReadCloser, error) {
+			reader, err := vm.OpenBlob(brisedb.NeedleAddr{VolumeID: volID, Offset: offset, Size: size})
+			if err != nil {
+				return nil, err
+			}
+			return io.NopCloser(reader), nil
+		},
+		SyncVolumeFn: vm.SyncVolume,
 		StatsFn: func() []volumeserver.VolumeStat {
 			infos := vm.Stats()
 			stats := make([]volumeserver.VolumeStat, len(infos))
@@ -70,7 +87,7 @@ func main() {
 		},
 	}
 
-	srv := volumeserver.New(backend, log)
+	srv := volumeserver.NewWithOptions(backend, log, volumeserver.Options{MaxUploadBytes: *maxUpload})
 	if err := srv.ListenAndServe(*addr); err != nil {
 		log.Error("volume server error", "error", err)
 		os.Exit(1)

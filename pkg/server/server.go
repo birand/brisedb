@@ -18,6 +18,9 @@ type Server struct {
 	db       *brisedb.BriseDB
 	listener net.Listener
 	wg       sync.WaitGroup
+	mu       sync.Mutex
+	closing  bool
+	conns    map[net.Conn]struct{}
 	ReadOnly bool // when true, write commands are rejected (replica mode)
 }
 
@@ -27,7 +30,7 @@ func New(db *brisedb.BriseDB, addr string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
-	return &Server{db: db, listener: l}, nil
+	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{})}, nil
 }
 
 // Start accepts connections until Shutdown is called.
@@ -35,20 +38,48 @@ func (s *Server) Start() error {
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
-			// listener closed — normal shutdown
-			return nil
+			s.mu.Lock()
+			closing := s.closing
+			s.mu.Unlock()
+			if closing {
+				s.wg.Wait()
+				return nil
+			}
+			return err
 		}
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
-		go func() {
+		s.mu.Unlock()
+		go func(conn net.Conn) {
 			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+			}()
 			s.handleConn(conn)
-		}()
+		}(conn)
 	}
 }
 
-// Shutdown closes the listener and waits for all connections to finish.
+// Shutdown closes the listener and active connections, then waits for handlers.
 func (s *Server) Shutdown() error {
-	err := s.listener.Close()
+	s.mu.Lock()
+	var err error
+	if !s.closing {
+		s.closing = true
+		err = s.listener.Close()
+		for conn := range s.conns {
+			conn.Close()
+		}
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
 	return err
 }
@@ -186,7 +217,10 @@ func (s *Server) handleConn(conn net.Conn) {
 				respond("-ERROR: PERSIST requires key")
 				continue
 			}
-			if session.Persist(args[0]) {
+			removed, err := session.PersistWithError(args[0])
+			if err != nil {
+				respond("-" + err.Error())
+			} else if removed {
 				respond("+1")
 			} else {
 				respond("+0")
@@ -217,9 +251,15 @@ func (s *Server) handleConn(conn net.Conn) {
 				continue
 			}
 			count := 10
-			if len(args) >= 3 && strings.ToUpper(args[1]) == "COUNT" {
-				if n, err := strconv.Atoi(args[2]); err == nil && n > 0 {
-					count = n
+			if len(args) != 1 {
+				if len(args) != 3 || !strings.EqualFold(args[1], "COUNT") {
+					respond("-ERROR: expected SCAN cursor [COUNT count]")
+					continue
+				}
+				count, err = strconv.Atoi(args[2])
+				if err != nil || count < 1 || count > brisedb.MaxScanCount {
+					respond(fmt.Sprintf("-ERROR: count must be between 1 and %d", brisedb.MaxScanCount))
+					continue
 				}
 			}
 			next, keys := session.Scan(cursor, count)
@@ -303,25 +343,47 @@ func (s *Server) handleConn(conn net.Conn) {
 func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex) {
 	rm := s.db.Replication()
 
-	// Register the replica channel before taking the snapshot so we don't miss
-	// any entries written between snapshot and registration.
 	ch := make(chan []byte, 4096)
-	rm.Register(ch)
+	snapshot, stale, err := s.db.BeginReplication(ch)
 	defer rm.Unregister(ch)
+	if err != nil {
+		return
+	}
+	select {
+	case <-stale:
+		return
+	default:
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-stale:
+			// Interrupt a blocked snapshot or live write immediately.
+			conn.Close()
+		case <-done:
+		}
+	}()
 
-	respond := func(msg string) {
+	respond := func(msg string) error {
 		wmu.Lock()
-		fmt.Fprintf(w, "%s\n", msg)
-		w.Flush()
-		wmu.Unlock()
+		defer wmu.Unlock()
+		if _, err := fmt.Fprintf(w, "%s\n", msg); err != nil {
+			return err
+		}
+		return w.Flush()
 	}
 
 	// Send snapshot
-	for _, entry := range s.db.Snapshot() {
-		respond("+" + string(entry))
+	for _, entry := range snapshot {
+		if err := respond("+" + string(entry)); err != nil {
+			return
+		}
 	}
 	// Signal end of snapshot
-	respond("+READY")
+	if err := respond("+READY"); err != nil {
+		return
+	}
 
 	// Drain any entries that arrived during snapshot, then stream live ones.
 	// A separate goroutine detects when the replica closes the connection.
@@ -333,19 +395,12 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 
 	for {
 		select {
-		case entry, ok := <-ch:
-			if !ok {
+		case entry := <-ch:
+			if err := respond("+" + string(entry)); err != nil {
 				return
 			}
-			wmu.Lock()
-			_, err := fmt.Fprintf(w, "+%s\n", entry)
-			if err == nil {
-				err = w.Flush()
-			}
-			wmu.Unlock()
-			if err != nil {
-				return
-			}
+		case <-stale:
+			return
 		case <-connClosed:
 			return
 		}

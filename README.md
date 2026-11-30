@@ -1,5 +1,7 @@
 # brisedb
 
+Version `0.2.0` adds WAL checkpoints, durable replicated writes, checksummed blob reads, replica resynchronization, and streaming HTTP downloads. Back up data directories before upgrading. The upgraded hash index requires a `0.2.0`-compatible build, and binary replication entries require updated consumers.
+
 A distributed key-value store with volume-based blob storage, replication across multiple machines and drives, and an HTTP API optimised for values between 1 MB and 1 GB. Inspired by [SeaweedFS](https://github.com/seaweedfs/seaweedfs), but simple.
 
 ---
@@ -111,7 +113,7 @@ SCAN cursor COUNT n       → +nextCursor n
 BEGIN
 SET x 1
 SET y 2
-COMMIT            → +OK  (writes to volumes + WAL atomically)
+COMMIT            → +OK  (records the transaction as one WAL batch)
 
 BEGIN
 SET x bad
@@ -219,10 +221,12 @@ With `replication_factor: 2`, every blob is written to 2 backends simultaneously
 ### 3. Start a read replica (optional)
 
 ```bash
-./replica --master localhost:6380 --data /var/brisedb-replica --addr :6382
+./replica --primary localhost:6380 --data /var/brisedb-replica --addr :6382
 ```
 
-The replica streams WAL entries from the master in real time and serves read-only queries on its own TCP port.
+The replica streams changes from the primary and serves read-only queries on its own TCP port. If the primary connection drops, the replica closes its client connections and retries. It reopens its listener after applying a fresh snapshot and removing keys absent from that snapshot.
+
+Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
 
 ---
 
@@ -251,6 +255,11 @@ All fields are optional; command-line flags override file values.
 | `volume_servers` | `[]` | Remote HTTP volume server base URLs |
 | `replication_factor` | `1` | Blob copies per write (1 = no replication) |
 | `max_volume_size` | `2147483648` | Max bytes per volume file before rotation (2 GiB) |
+| `max_upload_bytes` | `0` | Maximum HTTP blob upload size in bytes, including chunked requests. Zero leaves uploads unlimited. |
+
+Both `server` and `volume-server` accept `--max-upload-bytes`. A request over the configured limit returns HTTP `413`. With replicated volumes, the upload must fit the limits on the primary and its volume servers.
+
+Use `./server --fsync always` to sync new payloads on every configured volume copy before syncing the WAL and acknowledging the write. Remote volume servers must support durable-write acknowledgements. The default is `--fsync everysec`. `--fsync no` leaves WAL flushing to the OS during normal operation.
 
 ---
 
@@ -298,6 +307,7 @@ for entry := range r.Entries() {
 brisedb-data/
 ├── index.hash          # persistent hash index (key → NeedleAddr)
 ├── wal.log             # write-ahead log (needle addresses, no values)
+├── wal.checkpoint      # clean or interrupted shutdown state
 ├── vol-registry.json   # volume group registry (globalID → servers)
 └── volumes/
     ├── vol-000000.data
@@ -306,7 +316,9 @@ brisedb-data/
 ```
 
 - **`index.hash`** — open-addressing hash table, append-only. Default 1 M buckets (8 MiB). `COMPACT` rewrites it, removing tombstones and expired entries.
-- **`wal.log`** — one JSON line per committed SET/DELETE. Only used when the hash index is empty (crash recovery / first open). `COMPACT` rewrites it to match the live index.
+- New writes store a CRC32C checksum in the index and WAL. Full blob reads verify the checksum and try another volume copy on a mismatch. Existing entries remain readable without a checksum, and partial ranges do not validate the full blob. The upgraded index format requires a checksum-aware build.
+- Full HTTP downloads bypass the blob cache and stream with bounded memory. For checksummed local blobs, the server verifies the record before streaming it. For a remote copy, the server stages the response in a temporary file before sending it so a failed or corrupt copy can be rejected first.
+- **`wal.log`** — one newline-terminated JSON record per standalone SET/DELETE or transaction batch. On open, an unterminated final record is discarded. After an interrupted shutdown, BriseDB rebuilds the hash index from the WAL. `COMPACT` rewrites it to match the live index. Recovery from a WAL containing transaction batches requires a build that supports the `BATCH` record.
 - **Volume files** — `[8-byte big-endian size][payload bytes]` per entry. Never overwritten; values accumulate until the file reaches `max_volume_size`, then a new file is created in the same drive.
 
 ---
@@ -365,6 +377,8 @@ go test ./pkg/brisedb/ -bench=. -benchtime=1s -benchmem
 ---
 
 ## Development
+
+GitHub Actions runs the Go build, vet, and race tests on Linux, plus the Python integration suite on Python 3.10 and 3.12. The Python tests build and start a local Go server.
 
 ```bash
 # Run all tests

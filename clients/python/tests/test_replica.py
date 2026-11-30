@@ -1,5 +1,6 @@
 """Integration tests for brisedb Python ReplicaConn."""
 
+import json
 import time
 import threading
 
@@ -44,6 +45,16 @@ def test_replica_snapshot(server):
 
     assert entries.get("snap_a") == "1"
     assert entries.get("snap_b") == "2"
+
+
+def test_replica_parses_binary_entry():
+    replica = brisedb.ReplicaConn.__new__(brisedb.ReplicaConn)
+    replica._json = json
+    entry = replica._parse('{"Type":"SET","Key":"binary","Data":"/wCA"}')
+
+    assert entry is not None
+    assert entry.key == "binary"
+    assert entry.value == b"\xff\x00\x80"
 
 
 def test_replica_live_entries(server):

@@ -2,8 +2,10 @@ package brisedb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -23,10 +25,24 @@ var indexEntryBufPool = sync.Pool{
 // Compact() rewrites the index with a larger bucket table when load > 2.
 const DefaultBucketCount uint64 = 1 << 20 // 1 048 576
 
+// MaxKeyBytes is the maximum encoded key length in the on-disk index.
+const MaxKeyBytes = math.MaxUint16
+
+// ValidateKey checks that the key can be represented in the index.
+func ValidateKey(key string) error {
+	if len(key) > MaxKeyBytes {
+		return fmt.Errorf("key exceeds %d bytes", MaxKeyBytes)
+	}
+	return nil
+}
+
 const (
-	hiMagic      = "BRISEHDX"
-	hiVersion    = uint32(1)
+	hiLegacyMagic = "BRISEHDX"
+	hiMagic      = "BRISEHD2"
+	hiVersion    = uint32(2)
 	hiHeaderSize = int64(64)
+	indexDeletedFlag = byte(1)
+	indexChecksumFlag = byte(2)
 )
 
 // hashIndex is a persistent open-addressing-style hash table stored in a
@@ -50,7 +66,8 @@ const (
 //	[8]  Offset
 //	[8]  Size
 //	[8]  ExpiresAt    — Unix nanoseconds; 0 = no expiry
-//	[1]  deleted      — 0 = alive, 1 = tombstone
+//	[1]  flags        — bit 0 = tombstone, bit 1 = checksum present
+//	[4]  CRC32C       — present only when the checksum flag is set
 //
 // Writes prepend to the chain (update bucket → new entry → old head), so the
 // newest entry is always reachable first.  ForEach does a two-pass linear scan
@@ -72,6 +89,9 @@ const (
 //	Set/Delete serialize via hi.mu (sync.Mutex, writers-only).
 type hashIndex struct {
 	mu          sync.Mutex    // serializes writers; readers are lock-free
+	legacyFormat bool
+	scanMu      sync.RWMutex  // excludes batch publication from index scans
+	writeErr    error        // a failed rollback blocks further writes
 	f           *os.File
 	path        string
 	bucketCount uint64
@@ -124,6 +144,13 @@ func openHashIndex(path string, bucketCount uint64) (*hashIndex, error) {
 		f.Close()
 		return nil, fmt.Errorf("load hash index buckets: %w", err)
 	}
+	if hi.legacyFormat {
+		// Mark the upgraded format before appending checksum-bearing entries.
+		if _, err := hi.f.WriteAt(hi.encodeHeader()[:12], 0); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("update hash index format: %w", err)
+		}
+	}
 	return hi, nil
 }
 
@@ -173,7 +200,8 @@ func (hi *hashIndex) readHeader() error {
 	if _, err := hi.f.ReadAt(hdr, 0); err != nil {
 		return err
 	}
-	if string(hdr[0:8]) != hiMagic {
+	hi.legacyFormat = string(hdr[0:8]) == hiLegacyMagic
+	if string(hdr[0:8]) != hiMagic && !hi.legacyFormat {
 		return fmt.Errorf("hash index %s: bad magic %q", hi.path, hdr[0:8])
 	}
 	hi.bucketCount = binary.LittleEndian.Uint64(hdr[16:24])
@@ -215,6 +243,9 @@ func (hi *hashIndex) writeBucketFile(slot uint64, entryOff int64) error {
 // The caller owns buf and must not use it after returning it to a pool.
 func encodeIndexEntry(buf *[]byte, next int64, key string, addr NeedleAddr, expiresAt int64, deleted bool) {
 	need := 8 + 2 + len(key) + 4 + 8 + 8 + 8 + 1
+	if addr.Checksum != 0 {
+		need += 4
+	}
 	if cap(*buf) < need {
 		*buf = make([]byte, need)
 	} else {
@@ -229,10 +260,13 @@ func encodeIndexEntry(buf *[]byte, next int64, key string, addr NeedleAddr, expi
 	binary.LittleEndian.PutUint64(b[o:], addr.Offset); o += 8
 	binary.LittleEndian.PutUint64(b[o:], addr.Size); o += 8
 	binary.LittleEndian.PutUint64(b[o:], uint64(expiresAt)); o += 8
+	b[o] = 0
 	if deleted {
-		b[o] = 1
-	} else {
-		b[o] = 0
+		b[o] = indexDeletedFlag
+	}
+	if addr.Checksum != 0 {
+		b[o] |= indexChecksumFlag
+		binary.LittleEndian.PutUint32(b[o+1:], uint32(addr.Checksum-1))
 	}
 }
 
@@ -296,7 +330,21 @@ func (hi *hashIndex) readEntryAt(pos int64) (idxEntry, error) {
 	offset := binary.LittleEndian.Uint64(full[o:]); o += 8
 	sz := binary.LittleEndian.Uint64(full[o:]); o += 8
 	expiresAt := int64(binary.LittleEndian.Uint64(full[o:])); o += 8
-	deleted := full[o] != 0
+	flags := full[o]
+	var checksum uint64
+	if flags&indexChecksumFlag != 0 {
+		var raw [4]byte
+		if int64(n) >= totalSize+4 {
+			copy(raw[:], b[totalSize:totalSize+4])
+		} else if _, err := hi.f.ReadAt(raw[:], pos+totalSize); err != nil {
+			if bp != nil {
+				indexEntryBufPool.Put(bp)
+			}
+			return idxEntry{}, fmt.Errorf("hash index read checksum at %d: %w", pos, err)
+		}
+		checksum = uint64(binary.LittleEndian.Uint32(raw[:])) + 1
+		totalSize += 4
+	}
 
 	if bp != nil {
 		indexEntryBufPool.Put(bp)
@@ -305,9 +353,9 @@ func (hi *hashIndex) readEntryAt(pos int64) (idxEntry, error) {
 	return idxEntry{
 		next:      next,
 		key:       key,
-		addr:      NeedleAddr{VolumeID: volID, Offset: offset, Size: sz},
+		addr:      NeedleAddr{VolumeID: volID, Offset: offset, Size: sz, Checksum: checksum},
 		expiresAt: expiresAt,
-		deleted:   deleted,
+		deleted:   flags&indexDeletedFlag != 0,
 		size:      totalSize,
 	}, nil
 }
@@ -347,9 +395,15 @@ func (hi *hashIndex) Get(key string) (NeedleAddr, int64, bool) {
 
 // Set writes or updates key with the given needle address and expiry.
 func (hi *hashIndex) Set(key string, addr NeedleAddr, expiresAt int64) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	hi.mu.Lock()
 	defer hi.mu.Unlock()
 
+	if hi.writeErr != nil {
+		return hi.writeErr
+	}
 	slot := hi.hashSlot(key)
 	oldHead := int64(hi.buckets[slot].Load())
 
@@ -378,9 +432,15 @@ func (hi *hashIndex) Set(key string, addr NeedleAddr, expiresAt int64) error {
 
 // Delete appends a tombstone entry for key.
 func (hi *hashIndex) Delete(key string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
 	hi.mu.Lock()
 	defer hi.mu.Unlock()
 
+	if hi.writeErr != nil {
+		return hi.writeErr
+	}
 	slot := hi.hashSlot(key)
 	oldHead := int64(hi.buckets[slot].Load())
 
@@ -400,6 +460,91 @@ func (hi *hashIndex) Delete(key string) error {
 
 	hi.buckets[slot].Store(uint64(newOff))
 	return hi.writeBucketFile(slot, newOff)
+}
+
+// applyBatch stages index changes before recording the transaction in the WAL.
+// The caller holds the affected DB shards until the new heads and TTLs are live.
+func (hi *hashIndex) applyBatch(ops []walEntry, recordWAL func() error) error {
+	hi.mu.Lock()
+	defer hi.mu.Unlock()
+
+	if hi.writeErr != nil {
+		return hi.writeErr
+	}
+	for _, op := range ops {
+		if err := ValidateKey(op.Key); err != nil {
+			return err
+		}
+	}
+
+	start := hi.writePos.Load()
+	end := start
+	entryCount := hi.entryCount.Load()
+	heads := make(map[uint64]int64)
+	touched := make([]uint64, 0)
+	rollback := func(cause error) error {
+		var restoreErr error
+		for _, slot := range touched {
+			if err := hi.writeBucketFile(slot, int64(hi.buckets[slot].Load())); err != nil {
+				restoreErr = errors.Join(restoreErr, err)
+			}
+		}
+		if restoreErr == nil {
+			restoreErr = hi.f.Truncate(start)
+		}
+		if restoreErr != nil {
+			hi.writeErr = fmt.Errorf("hash index batch rollback: %w", restoreErr)
+			return errors.Join(cause, hi.writeErr)
+		}
+		return cause
+	}
+
+	var entry []byte
+	for _, op := range ops {
+		deleted := op.Type == "DELETE"
+		if deleted {
+			if _, _, ok := hi.Get(op.Key); !ok {
+				continue
+			}
+			if entryCount > 0 {
+				entryCount--
+			}
+		} else {
+			entryCount++
+		}
+		slot := hi.hashSlot(op.Key)
+		head, staged := heads[slot]
+		if !staged {
+			head = int64(hi.buckets[slot].Load())
+		}
+		addr := op.needleAddr()
+		encodeIndexEntry(&entry, head, op.Key, addr, op.ExpiresAt, deleted)
+		if _, err := hi.f.WriteAt(entry, end); err != nil {
+			return rollback(fmt.Errorf("append hash index batch: %w", err))
+		}
+		heads[slot] = end
+		end += int64(len(entry))
+	}
+
+	for slot, head := range heads {
+		// Include the current slot in case WriteAt only updates part of it.
+		touched = append(touched, slot)
+		if err := hi.writeBucketFile(slot, head); err != nil {
+			return rollback(fmt.Errorf("write hash index batch bucket: %w", err))
+		}
+	}
+	if err := recordWAL(); err != nil {
+		return rollback(err)
+	}
+
+	hi.scanMu.Lock()
+	for slot, head := range heads {
+		hi.buckets[slot].Store(uint64(head))
+	}
+	hi.entryCount.Store(entryCount)
+	hi.writePos.Store(end)
+	hi.scanMu.Unlock()
+	return nil
 }
 
 // forEachThreshold is the entry count above which ForEach switches from the
@@ -424,6 +569,8 @@ const forEachThreshold = 100_000
 // arrive during iteration are not observed (consistent read snapshot).
 // fn must not call Set or Delete (would deadlock on hi.mu).
 func (hi *hashIndex) ForEach(now time.Time, fn func(key string, addr NeedleAddr, expiresAt int64) bool) error {
+	hi.scanMu.RLock()
+	defer hi.scanMu.RUnlock()
 	snapCount := hi.entryCount.Load()
 	snapWritePos := hi.writePos.Load()
 
@@ -581,6 +728,9 @@ func (hi *hashIndex) Compact(now time.Time) error {
 	hi.mu.Lock()
 	defer hi.mu.Unlock()
 
+	hi.scanMu.Lock()
+	defer hi.scanMu.Unlock()
+
 	hi.f.Close()
 	f, err := os.OpenFile(hi.path, os.O_RDWR, 0644)
 	if err != nil {
@@ -609,6 +759,18 @@ func (hi *hashIndex) Close() error {
 	hdr := hi.encodeHeader()
 	hi.f.WriteAt(hdr, 0) //nolint:errcheck
 	return hi.f.Close()
+}
+
+func (hi *hashIndex) sync() error {
+	hi.mu.Lock()
+	defer hi.mu.Unlock()
+	if hi.writeErr != nil {
+		return hi.writeErr
+	}
+	if _, err := hi.f.WriteAt(hi.encodeHeader(), 0); err != nil {
+		return err
+	}
+	return hi.f.Sync()
 }
 
 // loadFactor returns the ratio of live entries to bucket slots.

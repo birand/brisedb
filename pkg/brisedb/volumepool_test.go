@@ -1,9 +1,15 @@
 package brisedb
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
@@ -35,11 +41,112 @@ func newTestVolumeServer(t *testing.T) (*httptest.Server, *VolumeManager) {
 		ReadFn: func(volID uint32, offset, size uint64) ([]byte, error) {
 			return vm.Read(NeedleAddr{VolumeID: volID, Offset: offset, Size: size})
 		},
-		StatsFn: func() []volumeserver.VolumeStat { return nil },
+		ReadRangeFn: func(volID uint32, offset, size, start, length uint64) ([]byte, error) {
+			return vm.ReadRange(NeedleAddr{VolumeID: volID, Offset: offset, Size: size}, start, length)
+		},
+		OpenBlobFn: func(volID uint32, offset, size uint64) (io.ReadCloser, error) {
+			reader, err := vm.OpenBlob(NeedleAddr{VolumeID: volID, Offset: offset, Size: size})
+			if err != nil {
+				return nil, err
+			}
+			return io.NopCloser(reader), nil
+		},
+		SyncVolumeFn: vm.SyncVolume,
+		StatsFn:      func() []volumeserver.VolumeStat { return nil },
 	}
 	ts := httptest.NewServer(volumeserver.New(backend, nil).Handler())
 	t.Cleanup(ts.Close)
 	return ts, vm
+}
+
+func TestFsyncAlwaysWaitsForRemotePayloadBeforeWAL(t *testing.T) {
+	vm := newTestVM(t, 0)
+	syncStarted := make(chan struct{})
+	releaseSync := make(chan struct{})
+	backend := &volumeserver.FuncBackend{
+		WriteToVolumeFn: func(id uint32, data []byte) (volumeserver.WriteResult, error) {
+			addr, err := vm.WriteToVolume(id, data)
+			return volumeserver.WriteResult{VolumeID: addr.VolumeID, Offset: addr.Offset, Size: addr.Size}, err
+		},
+		SyncVolumeFn: func(id uint32) error {
+			close(syncStarted)
+			<-releaseSync
+			return vm.SyncVolume(id)
+		},
+	}
+	remote := httptest.NewServer(volumeserver.New(backend, nil).Handler())
+	defer remote.Close()
+	db, err := NewBriseDB(t.TempDir(), DBOptions{
+		Fsync: FsyncAlways, VolumeServers: []string{remote.URL}, ReplicationFactor: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	done := make(chan struct{})
+	var writeErr error
+	go func() {
+		defer close(done)
+		writeErr = db.NewSession().Set("pending-sync", "payload")
+	}()
+	released := false
+	defer func() {
+		if !released {
+			close(releaseSync)
+		}
+		<-done
+	}()
+	select {
+	case <-syncStarted:
+	case <-done:
+		t.Fatalf("write finished before requesting remote sync: %v", writeErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not request remote sync")
+	}
+	wal, err := os.ReadFile(db.walPath)
+	if err != nil || bytes.Contains(wal, []byte("pending-sync")) {
+		t.Fatalf("write reached WAL before remote sync: %q, %v", wal, err)
+	}
+	if _, ok := db.NewSession().Get("pending-sync"); ok {
+		t.Fatal("write reached the index before remote sync")
+	}
+	// The deferred release also joins the goroutine on an assertion failure.
+	select {
+	case <-done:
+		t.Fatalf("write returned before remote sync: %v", writeErr)
+	default:
+	}
+	close(releaseSync)
+	released = true
+	<-done
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	wal, err = os.ReadFile(db.walPath)
+	if err != nil || !bytes.Contains(wal, []byte("pending-sync")) {
+		t.Fatalf("synced write missing from WAL: %q, %v", wal, err)
+	}
+}
+
+func TestFsyncAlwaysRejectsLocalSyncFailure(t *testing.T) {
+	dir := t.TempDir()
+	db, err := NewBriseDB(dir, DBOptions{Fsync: FsyncAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	volume := db.volumes.local.driveCurrent[0]
+	originalDrive := volume.drive
+	volume.drive = filepath.Join(dir, "missing-drive")
+	session := db.NewSession()
+	err = session.SetBlobStream("key", bytes.NewReader([]byte("data")), 4, 0)
+	volume.drive = originalDrive
+	if err == nil {
+		t.Fatal("stream append succeeded without syncing its volume directory")
+	}
+	if _, ok := session.GetBlobMeta("key"); ok {
+		t.Fatal("failed sync published the blob")
+	}
 }
 
 func TestVolumePool_LocalWriteRead(t *testing.T) {
@@ -140,6 +247,144 @@ func TestVolumePool_Replication_Failover(t *testing.T) {
 	}
 	if string(got) != string(data) {
 		t.Errorf("failover read: want %q, got %q", data, got)
+	}
+	part, err := pool.readRange(addr, 2, 3)
+	if err != nil || string(part) != "ilo" {
+		t.Fatalf("failover range read = %q, error = %v, want ilo", part, err)
+	}
+}
+
+func TestVolumePool_ReplicasWithBadChecksumAreSkipped(t *testing.T) {
+	ts, replica := newTestVolumeServer(t)
+	pool := newTestPool(t, 2, volumeserver.NewClient(ts.URL))
+	addr, err := pool.Write([]byte("good"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr.Checksum == 0 {
+		t.Fatal("write did not record a checksum")
+	}
+	corrupt := func(manager *VolumeManager) {
+		t.Helper()
+		v, err := manager.volumeForRead(addr.VolumeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(v.path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteAt([]byte("evil"), int64(addr.Offset+8)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corrupt(pool.local)
+	if got, err := pool.Read(addr); err != nil || string(got) != "good" {
+		t.Fatalf("failover read = %q, error = %v, want good", got, err)
+	}
+	stream, err := pool.openBlob(context.Background(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, ok := stream.(stagedBlob)
+	if !ok {
+		stream.Close()
+		t.Fatal("download did not fail over to the remote copy")
+	}
+	data, err := io.ReadAll(stream)
+	if closeErr := stream.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil || string(data) != "good" {
+		t.Fatalf("downloaded blob = %q, error = %v, want good", data, err)
+	}
+	if _, err := os.Stat(staged.Name()); !os.IsNotExist(err) {
+		t.Fatalf("temporary download file remains: %v", err)
+	}
+	corrupt(replica)
+	if got, err := pool.Read(addr); err == nil {
+		t.Fatalf("all copies are corrupt, read returned %q", got)
+	}
+	if stream, err := pool.openBlob(context.Background(), addr); err == nil {
+		stream.Close()
+		t.Fatal("a corrupt copy was returned for download")
+	}
+}
+
+func TestVolumePool_ConcurrentReplicatedWritesFailOver(t *testing.T) {
+	ts, _ := newTestVolumeServer(t)
+	pool := newTestPool(t, 2, volumeserver.NewClient(ts.URL))
+
+	type result struct {
+		addr NeedleAddr
+		data string
+		err  error
+	}
+	const writers = 24
+	results := make(chan result, writers)
+	start := make(chan struct{})
+	for i := 0; i < writers; i++ {
+		go func(i int) {
+			<-start
+			data := fmt.Sprintf("blob-%02d", i)
+			addr, err := pool.Write([]byte(data))
+			results <- result{addr, data, err}
+		}(i)
+	}
+	close(start)
+	written := make([]result, 0, writers)
+	for i := 0; i < writers; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Error(r.err)
+			continue
+		}
+		written = append(written, r)
+	}
+
+	if err := pool.local.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range written {
+		got, err := pool.Read(r.addr)
+		if err != nil || string(got) != r.data {
+			t.Fatalf("failover at %+v = %q, error = %v, want %q", r.addr, got, err, r.data)
+		}
+	}
+}
+
+func TestVolumePool_ReplicaOffsetMismatchSealsGroup(t *testing.T) {
+	ts, replica := newTestVolumeServer(t)
+	pool := newTestPool(t, 2, volumeserver.NewClient(ts.URL))
+	first, err := pool.Write([]byte("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a replica that accepted an extra append to the active group.
+	if _, err := replica.WriteToVolume(first.VolumeID, []byte("extra")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Write([]byte("rejected")); err == nil {
+		t.Fatal("write accepted a replica offset mismatch")
+	}
+	next, err := pool.Write([]byte("next"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.VolumeID == first.VolumeID {
+		t.Fatalf("write reused the divergent volume group %d", next.VolumeID)
+	}
+	if err := pool.local.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		addr NeedleAddr
+		want string
+	}{{first, "first"}, {next, "next"}} {
+		if got, err := pool.Read(item.addr); err != nil || string(got) != item.want {
+			t.Fatalf("failover at %+v = %q, error = %v, want %q", item.addr, got, err, item.want)
+		}
 	}
 }
 

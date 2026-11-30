@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -15,16 +16,21 @@ type ReplicaConn struct {
 }
 
 // DialReplica connects to primaryAddr and sends the REPLICATE handshake.
-// It reads (and discards) the snapshot entries, waiting for +READY, then
-// returns a ReplicaConn ready to stream live entries.
-//
-// applyFn is called for each snapshot entry (before +READY) and each live
-// entry after. It receives the raw JSON bytes of the WAL entry.
+// It applies snapshot entries up to +READY and returns a live stream.
 func DialReplica(primaryAddr string, applyFn func([]byte) error) (*ReplicaConn, error) {
-	conn, err := net.Dial("tcp", primaryAddr)
+	return DialReplicaContext(context.Background(), primaryAddr, applyFn)
+}
+
+// DialReplicaContext allows cancellation while connecting and applying the snapshot.
+// The caller owns the returned connection and controls the live stream separately.
+func DialReplicaContext(ctx context.Context, primaryAddr string, applyFn func([]byte) error) (*ReplicaConn, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", primaryAddr)
 	if err != nil {
 		return nil, fmt.Errorf("replica: dial %s: %w", primaryAddr, err)
 	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	if _, err := fmt.Fprintf(conn, "REPLICATE\n"); err != nil {
 		conn.Close()
@@ -55,6 +61,10 @@ func DialReplica(primaryAddr string, applyFn func([]byte) error) (*ReplicaConn, 
 		}
 	}
 
+	if !stop() {
+		conn.Close()
+		return nil, ctx.Err()
+	}
 	return &ReplicaConn{conn: conn, r: r}, nil
 }
 

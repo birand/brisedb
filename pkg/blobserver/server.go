@@ -21,22 +21,34 @@ import (
 	"strings"
 	"time"
 
+	"github.com/birand/brisedb/internal/httpbody"
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
 // Server is an HTTP blob gateway backed by a BriseDB instance.
 type Server struct {
-	db  *brisedb.BriseDB
-	mux *http.ServeMux
-	log *slog.Logger
+	db             *brisedb.BriseDB
+	mux            *http.ServeMux
+	log            *slog.Logger
+	maxUploadBytes int64
+}
+
+// Options configures the HTTP blob server.
+type Options struct {
+	MaxUploadBytes int64 // zero disables the limit
 }
 
 // New creates a Server wrapping db.
 func New(db *brisedb.BriseDB, log *slog.Logger) *Server {
+	return NewWithOptions(db, log, Options{})
+}
+
+// NewWithOptions creates an HTTP blob server with the given options.
+func NewWithOptions(db *brisedb.BriseDB, log *slog.Logger, opts Options) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Server{db: db, log: log}
+	s := &Server{db: db, log: log, maxUploadBytes: opts.MaxUploadBytes}
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("/v1/blobs/", s.handleBlob)
 	s.mux.HandleFunc("/v1/keys", s.handleKeys)
@@ -64,6 +76,10 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing key", http.StatusBadRequest)
 		return
 	}
+	if err := brisedb.ValidateKey(key); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodPut:
@@ -84,6 +100,9 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 // Body: raw blob bytes (streamed directly to volume storage)
 // Response: JSON {"key":"...","size":N,"expires_at":T}
 func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
+	if !httpbody.LimitUpload(w, r, s.maxUploadBytes) {
+		return
+	}
 	var ttl time.Duration
 	if raw := r.URL.Query().Get("ttl"); raw != "" {
 		var err error
@@ -100,6 +119,9 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
 	if r.ContentLength >= 0 {
 		// Content-Length known: stream directly to the volume without buffering.
 		if err := sess.SetBlobStream(key, r.Body, r.ContentLength, ttl); err != nil {
+			if httpbody.RejectOversize(w, err) {
+				return
+			}
 			s.log.Error("putBlob stream failed", "key", key, "error", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -109,10 +131,16 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
 		// Content-Length unknown (chunked encoding): buffer in RAM.
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
+			if httpbody.RejectOversize(w, err) {
+				return
+			}
 			http.Error(w, fmt.Sprintf("read body: %v", err), http.StatusBadRequest)
 			return
 		}
 		if err := sess.SetBlob(key, data, ttl); err != nil {
+			if httpbody.RejectOversize(w, err) {
+				return
+			}
 			s.log.Error("putBlob failed", "key", key, "error", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -175,6 +203,7 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, key string, sen
 	if rangeHdr != "" {
 		start, length, err := parseRange(rangeHdr, size)
 		if err != nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 			http.Error(w, "bad range: "+err.Error(), http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
@@ -191,15 +220,18 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, key string, sen
 	}
 
 	// Full blob
-	data, err := sess.ReadBlobAt(meta.Addr, 0, -1)
+	stream, err := sess.OpenBlob(r.Context(), meta.Addr)
 	if err != nil {
 		s.log.Error("getBlob failed", "key", key, "error", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	defer stream.Close()
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	w.Write(data)
+	if _, err := io.Copy(w, stream); err != nil {
+		s.log.Error("stream blob failed", "key", key, "error", err)
+	}
 }
 
 func (s *Server) deleteBlob(w http.ResponseWriter, r *http.Request, key string) {
@@ -247,10 +279,23 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	cursor, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
-	count, _ := strconv.Atoi(r.URL.Query().Get("count"))
-	if count <= 0 {
-		count = 100
+	query := r.URL.Query()
+	cursor, count := 0, 100
+	if query.Has("cursor") {
+		n, err := strconv.Atoi(query.Get("cursor"))
+		if err != nil || n < 0 {
+			http.Error(w, "cursor must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		cursor = n
+	}
+	if query.Has("count") {
+		n, err := strconv.Atoi(query.Get("count"))
+		if err != nil || n < 1 || n > brisedb.MaxScanCount {
+			http.Error(w, fmt.Sprintf("count must be between 1 and %d", brisedb.MaxScanCount), http.StatusBadRequest)
+			return
+		}
+		count = n
 	}
 	sess := s.db.NewSession()
 	next, keys := sess.Scan(cursor, count)
@@ -308,6 +353,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // Returns (start, length) clamped to [0, total).
 // length == -1 means read to end.
 func parseRange(hdr string, total int64) (start, length int64, err error) {
+	if total <= 0 {
+		return 0, 0, fmt.Errorf("range requires non-empty content")
+	}
 	if !strings.HasPrefix(hdr, "bytes=") {
 		return 0, 0, fmt.Errorf("unsupported range unit")
 	}

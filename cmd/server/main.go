@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
@@ -19,9 +22,23 @@ func main() {
 	addr := flag.String("addr", "", "TCP address to listen on (overrides config)")
 	dataDir := flag.String("data", "", "database directory (overrides config)")
 	httpAddr := flag.String("http", "", "HTTP blob API address (e.g. :6381); empty = disabled")
+	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP blob upload limit in bytes (0 = unlimited; overrides config)")
+	fsync := flag.String("fsync", "everysec", "durability mode: everysec, always, or no")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	var fsyncMode brisedb.FsyncMode
+	switch *fsync {
+	case "everysec":
+		fsyncMode = brisedb.FsyncEverySec
+	case "always":
+		fsyncMode = brisedb.FsyncAlways
+	case "no":
+		fsyncMode = brisedb.FsyncNo
+	default:
+		logger.Error("invalid fsync mode", "fsync", *fsync)
+		os.Exit(1)
+	}
 
 	explicit := isFlagSet("config")
 	cfg, err := config.Load(*configPath, explicit)
@@ -34,6 +51,13 @@ func main() {
 	if *httpAddr != "" {
 		cfg.HTTPAddr = *httpAddr
 	}
+	if isFlagSet("max-upload-bytes") {
+		cfg.MaxUploadBytes = *maxUpload
+	}
+	if cfg.MaxUploadBytes < 0 {
+		logger.Error("max upload bytes must be non-negative")
+		os.Exit(1)
+	}
 
 	logger.Info("starting brisedb", "addr", cfg.Addr, "http", cfg.HTTPAddr,
 		"data", cfg.DataDir, "drives", cfg.Drives)
@@ -44,6 +68,7 @@ func main() {
 		MaxVolumeSize:     cfg.MaxVolumeSize,
 		ReplicationFactor: cfg.ReplicationFactor,
 		CacheSize:         cfg.CacheSize,
+		Fsync:             fsyncMode,
 	})
 	if err != nil {
 		logger.Error("failed to open database", "error", err)
@@ -51,10 +76,12 @@ func main() {
 	}
 
 	// Start HTTP blob server if configured.
+	var blobHTTP *http.Server
 	if cfg.HTTPAddr != "" {
-		blob := blobserver.New(db, logger)
+		blob := blobserver.NewWithOptions(db, logger, blobserver.Options{MaxUploadBytes: cfg.MaxUploadBytes})
+		blobHTTP = &http.Server{Addr: cfg.HTTPAddr, Handler: blob.Handler()}
 		go func() {
-			if err := http.ListenAndServe(cfg.HTTPAddr, blob.Handler()); err != nil {
+			if err := blobHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("blob server error", "error", err)
 			}
 		}()
@@ -79,12 +106,27 @@ func main() {
 
 	if err := srv.Start(); err != nil {
 		logger.Error("server error", "error", err)
+		srv.Shutdown()
+	}
+	if blobHTTP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := blobHTTP.Shutdown(ctx)
+		cancel()
+		if err != nil {
+			// An active handler can still be writing. Keep the checkpoint
+			// dirty so the next process recovers from the WAL.
+			logger.Error("blob server shutdown failed", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	if err := db.Compact(); err != nil {
 		logger.Error("compact failed", "error", err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		logger.Error("database close failed", "error", err)
+		os.Exit(1)
+	}
 }
 
 func isFlagSet(name string) bool {

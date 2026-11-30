@@ -3,6 +3,7 @@ package brisedb
 import (
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
+
+var blobChecksumTable = crc32.MakeTable(crc32.Castagnoli)
 
 // volumeGroup describes one logical write target and its replicas.
 //
@@ -50,6 +53,7 @@ type volumeMember struct {
 // providing automatic failover when a member is down.
 type VolumePool struct {
 	mu                sync.Mutex
+	replicatedWriteMu sync.Mutex // orders appends across all copies of a group
 	local             *VolumeManager
 	remotes           []*volumeserver.Client
 	registry          map[uint32]*volumeGroup
@@ -58,6 +62,7 @@ type VolumePool struct {
 	replicationFactor int          // total copies per group (1 = no replication)
 	registryPath      string
 	cache             *lruCache // nil = disabled
+	syncWrites        bool      // persist new payloads before returning their addresses
 }
 
 // newVolumePool creates a VolumePool.
@@ -102,6 +107,10 @@ func newVolumePool(local *VolumeManager, remotes []*volumeserver.Client, dataDir
 // Returns a NeedleAddr whose Offset is the primary member's offset (identical
 // on all members due to group-based writes).
 func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
+	if p.hasRemoteReplicas() {
+		p.replicatedWriteMu.Lock()
+		defer p.replicatedWriteMu.Unlock()
+	}
 	p.mu.Lock()
 	group, err := p.getOrCreateGroup()
 	p.mu.Unlock()
@@ -112,63 +121,96 @@ func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
 	// Write to primary first to get the canonical offset.
 	primaryAddr, err := p.writeToMember(group.Members[0], group.ID, data)
 	if err != nil {
+		if len(group.Members) > 1 {
+			p.sealGroup(group)
+		}
 		return NeedleAddr{}, fmt.Errorf("volume group %d primary write: %w", group.ID, err)
 	}
 
 	// Replicate to remaining members concurrently.
 	if len(group.Members) > 1 {
-		type replicaErr struct{ idx int; err error }
-		errCh := make(chan replicaErr, len(group.Members)-1)
+		errCh := make(chan error, len(group.Members)-1)
 		for i := 1; i < len(group.Members); i++ {
 			i := i
 			go func() {
-				_, err := p.writeToMember(group.Members[i], group.ID, data)
-				errCh <- replicaErr{i, err}
+				addr, err := p.writeToMember(group.Members[i], group.ID, data)
+				if err == nil && addr != primaryAddr {
+					err = fmt.Errorf("address %+v differs from primary %+v", addr, primaryAddr)
+				}
+				if err != nil {
+					err = fmt.Errorf("volume group %d replica %d write: %w", group.ID, i, err)
+				}
+				errCh <- err
 			}()
 		}
+		var writeErr error
 		for range group.Members[1:] {
-			if re := <-errCh; re.err != nil {
-				return NeedleAddr{}, fmt.Errorf("volume group %d replica %d write: %w",
-					group.ID, re.idx, re.err)
+			if err := <-errCh; err != nil && writeErr == nil {
+				writeErr = err
 			}
+		}
+		if writeErr != nil {
+			p.sealGroup(group)
+			return NeedleAddr{}, writeErr
 		}
 	}
 
-	return NeedleAddr{VolumeID: group.ID, Offset: primaryAddr.Offset, Size: primaryAddr.Size}, nil
+	primaryAddr.Checksum = uint64(crc32.Checksum(data, blobChecksumTable)) + 1
+	return primaryAddr, nil
 }
 
 // WriteStream streams size bytes from r into the active volume group without
 // buffering the payload in RAM. When replication is enabled (>1 member), it
 // falls back to buffering via io.ReadAll so the data can be sent to all members.
 func (p *VolumePool) WriteStream(r io.Reader, size int64) (NeedleAddr, error) {
-	p.mu.Lock()
-	group, err := p.getOrCreateGroup()
-	p.mu.Unlock()
-	if err != nil {
-		return NeedleAddr{}, err
+	if size < 0 || size > maxStreamPayloadSize {
+		return NeedleAddr{}, fmt.Errorf("invalid stream size %d", size)
 	}
-
-	// Single local member: stream directly, no buffer needed.
-	if len(group.Members) == 1 && group.Members[0].ServerURL == "" {
-		return p.local.WriteStream(r, size)
+	if !p.hasRemoteReplicas() {
+		p.mu.Lock()
+		_, err := p.getOrCreateGroup()
+		p.mu.Unlock()
+		if err != nil {
+			return NeedleAddr{}, err
+		}
+		checksum := crc32.New(blobChecksumTable)
+		addr, err := p.local.WriteStream(io.TeeReader(r, checksum), size)
+		addr, err = p.finishLocalWrite(addr, err)
+		if err != nil {
+			return NeedleAddr{}, err
+		}
+		addr.Checksum = uint64(checksum.Sum32()) + 1
+		return addr, nil
 	}
 
 	// Replication: buffer once, then fan out (same as Write).
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, size+1))
 	if err != nil {
 		return NeedleAddr{}, fmt.Errorf("stream read for replication: %w", err)
 	}
+	if int64(len(data)) != size {
+		return NeedleAddr{}, fmt.Errorf("stream read for replication: expected %d bytes, read %d", size, len(data))
+	}
 	return p.Write(data)
+}
+
+func (p *VolumePool) hasRemoteReplicas() bool {
+	return p.replicationFactor > 1 && len(p.remotes) > 0
 }
 
 // Read retrieves a blob, checking the LRU cache first.
 // On a cache miss it tries group members in order (automatic failover)
 // and populates the cache on success.
 func (p *VolumePool) Read(addr NeedleAddr) ([]byte, error) {
+	return p.readRange(addr, 0, addr.Size)
+}
+
+func (p *VolumePool) readRange(addr NeedleAddr, start, length uint64) ([]byte, error) {
+	full := start == 0 && length == addr.Size
 	// Cache lookup — no lock needed, lruCache is internally synchronized.
 	if p.cache != nil {
 		if data, ok := p.cache.get(addr); ok {
-			return data, nil
+			return data[start : start+length], nil
 		}
 	}
 
@@ -176,6 +218,13 @@ func (p *VolumePool) Read(addr NeedleAddr) ([]byte, error) {
 	group := p.registry[addr.VolumeID]
 	p.mu.Unlock()
 
+	read := func(m volumeMember) ([]byte, error) {
+		data, err := p.readFromMember(m, addr, start, length, full)
+		if err == nil && full && addr.Checksum != 0 && uint64(crc32.Checksum(data, blobChecksumTable))+1 != addr.Checksum {
+			return nil, fmt.Errorf("volume %d at offset %d: blob checksum mismatch", addr.VolumeID, addr.Offset)
+		}
+		return data, err
+	}
 	var (
 		data    []byte
 		lastErr error
@@ -183,10 +232,11 @@ func (p *VolumePool) Read(addr NeedleAddr) ([]byte, error) {
 
 	if group == nil {
 		// Legacy data: assume single local member.
-		data, lastErr = p.local.Read(addr)
+		data, lastErr = read(volumeMember{})
 	} else {
+		addr.VolumeID = group.ID
 		for _, m := range group.Members {
-			data, lastErr = p.readFromMember(m, group.ID, addr.Offset, addr.Size)
+			data, lastErr = read(m)
 			if lastErr == nil {
 				break
 			}
@@ -201,7 +251,7 @@ func (p *VolumePool) Read(addr NeedleAddr) ([]byte, error) {
 	}
 
 	// Populate cache for future reads.
-	if p.cache != nil {
+	if full && p.cache != nil {
 		p.cache.set(addr, data)
 	}
 	return data, nil
@@ -307,12 +357,23 @@ func (p *VolumePool) getOrCreateGroup() (*volumeGroup, error) {
 
 	group := &volumeGroup{ID: groupID, Members: members}
 	p.registry[groupID] = group
-	p.activeGroup = group
 
 	if err := p.saveRegistryLocked(); err != nil {
+		delete(p.registry, groupID)
 		return nil, err
 	}
+	p.activeGroup = group
 	return group, nil
+}
+
+// sealGroup keeps existing addresses readable and prevents future appends to
+// a group whose members may have advanced by different amounts.
+func (p *VolumePool) sealGroup(group *volumeGroup) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.activeGroup == group {
+		p.activeGroup = nil
+	}
 }
 
 // allBackends returns all backends (local first, then remotes) as volumeMembers.
@@ -327,28 +388,53 @@ func (p *VolumePool) allBackends() []volumeMember {
 
 func (p *VolumePool) writeToMember(m volumeMember, groupID uint32, data []byte) (NeedleAddr, error) {
 	if m.ServerURL == "" {
-		return p.local.WriteToVolume(groupID, data)
+		addr, err := p.local.WriteToVolume(groupID, data)
+		return p.finishLocalWrite(addr, err)
 	}
 	client := p.remoteByURL(m.ServerURL)
 	if client == nil {
 		return NeedleAddr{}, fmt.Errorf("no client for %q", m.ServerURL)
 	}
-	res, err := client.WriteToVolume(groupID, data)
+	var res volumeserver.WriteResult
+	var err error
+	if p.syncWrites {
+		res, err = client.WriteToVolumeSync(groupID, data)
+	} else {
+		res, err = client.WriteToVolume(groupID, data)
+	}
 	if err != nil {
 		return NeedleAddr{}, err
 	}
 	return NeedleAddr{VolumeID: res.VolumeID, Offset: res.Offset, Size: res.Size}, nil
 }
 
-func (p *VolumePool) readFromMember(m volumeMember, localVolID uint32, offset, size uint64) ([]byte, error) {
+func (p *VolumePool) finishLocalWrite(addr NeedleAddr, err error) (NeedleAddr, error) {
+	if err != nil {
+		return NeedleAddr{}, err
+	}
+	if p.syncWrites {
+		if err := p.local.SyncVolume(addr.VolumeID); err != nil {
+			return NeedleAddr{}, err
+		}
+	}
+	return addr, nil
+}
+
+func (p *VolumePool) readFromMember(m volumeMember, addr NeedleAddr, start, length uint64, full bool) ([]byte, error) {
 	if m.ServerURL == "" {
-		return p.local.Read(NeedleAddr{VolumeID: localVolID, Offset: offset, Size: size})
+		if full {
+			return p.local.Read(addr)
+		}
+		return p.local.ReadRange(addr, start, length)
 	}
 	client := p.remoteByURL(m.ServerURL)
 	if client == nil {
 		return nil, fmt.Errorf("no client for %q", m.ServerURL)
 	}
-	return client.Read(localVolID, offset, size)
+	if full {
+		return client.Read(addr.VolumeID, addr.Offset, addr.Size)
+	}
+	return client.ReadRange(addr.VolumeID, addr.Offset, addr.Size, start, length)
 }
 
 func (p *VolumePool) remoteByURL(url string) *volumeserver.Client {
@@ -413,11 +499,20 @@ func (p *VolumePool) writeRegistrySnap(snap map[uint32]*volumeGroup) error {
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp)
 	if err := json.NewEncoder(f).Encode(snap); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
-	f.Close()
-	return os.Rename(tmp, p.registryPath)
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p.registryPath); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(p.registryPath))
 }

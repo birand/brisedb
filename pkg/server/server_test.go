@@ -5,10 +5,49 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/birand/brisedb/pkg/brisedb"
 )
+
+func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	primary, replica := net.Pipe()
+	defer primary.Close()
+	defer replica.Close()
+	if err := replica.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{db: db}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleReplicate(primary, bufio.NewWriter(primary), &sync.Mutex{})
+	}()
+	line, err := bufio.NewReader(replica).ReadString('\n')
+	if err != nil || line != "+READY\n" {
+		t.Fatalf("replication ready = %q, error = %v", line, err)
+	}
+	session := db.NewSession()
+	// Leave the first live network write blocked and overrun the queue.
+	for i := 0; i < 4098; i++ {
+		if err := session.Set("key", "value"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("overflow did not interrupt the blocked replication write")
+	}
+}
 
 // startTestServer spins up a server on a random port and returns a cleanup func.
 func startTestServer(t *testing.T) (addr string, cleanup func()) {

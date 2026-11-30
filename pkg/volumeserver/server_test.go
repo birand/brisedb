@@ -2,11 +2,51 @@ package volumeserver_test
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
+
+func TestServer_UploadLimit(t *testing.T) {
+	backend := &memBackend{}
+	handler := volumeserver.NewWithOptions(backend, nil, volumeserver.Options{MaxUploadBytes: 4}).Handler()
+	for _, chunked := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/write?vol=1", strings.NewReader("large"))
+		if chunked {
+			req.ContentLength = -1
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge || len(backend.blobs) != 0 {
+			t.Fatalf("oversized upload, chunked=%t: status = %d, records = %d", chunked, w.Code, len(backend.blobs))
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/write?vol=1", strings.NewReader("okay"))
+	req.ContentLength = -1
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || len(backend.blobs) != 1 {
+		t.Fatalf("upload at limit: status = %d, records = %d", w.Code, len(backend.blobs))
+	}
+}
+
+func TestDurableAppendRejectsLegacyAcknowledgement(t *testing.T) {
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"vol_id":1,"offset":0,"size":4}`)
+	}))
+	defer legacy.Close()
+	client := volumeserver.NewClient(legacy.URL)
+	if _, err := client.WriteToVolumeSync(1, []byte("data")); err == nil {
+		t.Fatal("accepted durable write without a sync acknowledgement")
+	}
+	if _, err := client.WriteToVolume(1, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // memBackend is an in-memory Backend for unit tests.
 type memBackend struct {
@@ -57,6 +97,35 @@ func TestServer_WriteRead(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Errorf("Read: want %q, got %q", payload, got)
+	}
+}
+
+func TestClient_ReadRange(t *testing.T) {
+	const payload = "0123456789"
+	for _, partial := range []bool{true, false} {
+		t.Run(fmt.Sprintf("range_backend_%t", partial), func(t *testing.T) {
+			fallback := &memBackend{blobs: [][]byte{[]byte(payload)}}
+			var backend volumeserver.Backend = fallback
+			if partial {
+				backend = &volumeserver.FuncBackend{
+					ReadFn: func(uint32, uint64, uint64) ([]byte, error) {
+						return nil, fmt.Errorf("did not expect a full blob read")
+					},
+					ReadRangeFn: func(_ uint32, _, size, start, length uint64) ([]byte, error) {
+						if size != 10 || start != 3 || length != 2 {
+							return nil, fmt.Errorf("unexpected range: size=%d, start=%d, length=%d", size, start, length)
+						}
+						return []byte(payload[start : start+length]), nil
+					},
+				}
+			}
+			ts := httptest.NewServer(volumeserver.New(backend, nil).Handler())
+			defer ts.Close()
+			data, err := volumeserver.NewClient(ts.URL).ReadRange(0, 0, 10, 3, 2)
+			if err != nil || string(data) != "34" {
+				t.Fatalf("range read = %q, error = %v, want 34", data, err)
+			}
+		})
 	}
 }
 

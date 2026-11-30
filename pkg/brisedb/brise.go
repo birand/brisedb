@@ -2,12 +2,17 @@ package brisedb
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
@@ -17,11 +22,11 @@ type FsyncMode int
 
 const (
 	// FsyncEverySec syncs the WAL to disk at most once per second (default).
-	// A crash can lose at most ~1 second of committed writes.
+	// Recent writes can be lost on a crash before the next sync.
 	FsyncEverySec FsyncMode = iota
 
-	// FsyncAlways syncs the WAL after every batch of writes.
-	// Safest: zero data loss on crash; slowest under high write load.
+	// FsyncAlways syncs new payloads on all volume copies before their
+	// addresses are committed to the WAL, then syncs each WAL batch.
 	FsyncAlways
 
 	// FsyncNo never calls fsync. The OS flushes at its own discretion.
@@ -33,49 +38,61 @@ const (
 type Map = map[string]string
 
 // walEntry is the on-disk format for WAL records.
-// Value is never written to the WAL file; it is only populated when entries
+// Value and Data are never written to the WAL file; they are only populated when entries
 // are sent over the replication stream (snapshot + live fanout).
 type walEntry struct {
 	Type      string
 	Key       string
-	Value     string `json:",omitempty"` // replication only
-	VolumeID  uint32 `json:",omitempty"`
-	Offset    uint64 `json:",omitempty"`
-	Size      uint64 `json:",omitempty"`
-	ExpiresAt int64  `json:",omitempty"` // Unix nanoseconds; 0 = no expiry
+	Value     string     `json:",omitempty"` // replication only
+	Data      []byte     `json:",omitempty"` // replication only, base64-encoded by JSON
+	VolumeID  uint32     `json:",omitempty"`
+	Offset    uint64     `json:",omitempty"`
+	Size      uint64     `json:",omitempty"`
+	Checksum  uint64     `json:",omitempty"`
+	ExpiresAt int64      `json:",omitempty"` // Unix nanoseconds; 0 = no expiry
+	Entries   []walEntry `json:",omitempty"` // transaction WAL record
+}
+
+func walSet(key string, addr NeedleAddr, expiresAt int64) walEntry {
+	return walEntry{
+		Type: "SET", Key: key, VolumeID: addr.VolumeID, Offset: addr.Offset,
+		Size: addr.Size, Checksum: addr.Checksum, ExpiresAt: expiresAt,
+	}
+}
+
+func (op walEntry) needleAddr() NeedleAddr {
+	return NeedleAddr{VolumeID: op.VolumeID, Offset: op.Offset, Size: op.Size, Checksum: op.Checksum}
 }
 
 // walMsg is a request sent to the WAL flusher goroutine.
 // Normal writes set data; Compact swaps set newFile (data is nil).
 type walMsg struct {
 	data    []byte   // serialised WAL line (including trailing newline)
-	newFile *os.File // non-nil: swap the active WAL file after flushing pending data
+	newFile *os.File // non-nil: install this temporary WAL after flushing pending data
 	done    chan error
 }
 
 // BriseDB encapsulates shared database state. Thread-safe.
 // Transaction state lives in Session — one per connection.
 type BriseDB struct {
-	mu          keyedMutex                     // sharded per-key RWMutex (64 shards)
-	hindex      *hashIndex                     // persistent on-disk hash index (key → NeedleAddr)
-	expiry      [numShards]map[string]time.Time // TTL cache; shard i protected by mu.shards[i]
-	pubsub      *PubSub
-	replication *replicationManager
-	volumes     *VolumePool
-	walFile     *os.File
-	walPath     string
-	walCh       chan walMsg    // WAL write requests; consumed by walFlusher goroutine
-	walDone     chan struct{}  // closed by walFlusher after it drains and exits
-	walErr      atomic.Value  // stores the last *walError; read by writeWAL on fire-and-forget path
-	stopCh      chan struct{}
-	fsyncMode   FsyncMode
+	mu           keyedMutex                      // sharded per-key RWMutex (64 shards)
+	hindex       *hashIndex                      // persistent on-disk hash index (key → NeedleAddr)
+	expiry       [numShards]map[string]time.Time // TTL cache; shard i protected by mu.shards[i]
+	pubsub       *PubSub
+	replication  *replicationManager
+	volumes      *VolumePool
+	walFile      *os.File
+	walPath      string
+	walLifecycle sync.Mutex    // serializes compaction with Close
+	walCh        chan walMsg   // WAL write requests; consumed by walFlusher goroutine
+	walDone      chan struct{} // closed by walFlusher after it drains and exits
+	walErr       atomic.Pointer[walError]
+	stopCh       chan struct{}
+	evictionDone chan struct{}
+	fsyncMode    FsyncMode
 }
 
-// walError wraps a WAL flush error so it can be stored in an atomic.Value
-// (which requires a consistent concrete type across all Store calls).
 type walError struct{ err error }
-
-func (e *walError) Error() string { return e.err.Error() }
 
 // DBOptions configures optional behaviour of NewBriseDB.
 type DBOptions struct {
@@ -111,7 +128,7 @@ type DBOptions struct {
 // The WAL is stored at dataDir/wal.log; volume files at dataDir/volumes/
 // and any ExtraDrives specified in opts.
 func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := makeDurableDir(dataDir); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
@@ -121,9 +138,20 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	}
 
 	walPath := filepath.Join(dataDir, "wal.log")
-	walFile, err := os.OpenFile(walPath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
+	walFile, err := os.OpenFile(walPath, os.O_APPEND|os.O_RDWR, 0644)
+	if os.IsNotExist(err) {
+		// A checkpointed database must never rebuild from a newly created,
+		// empty WAL after its original log has gone missing.
+		if _, stateErr := os.Stat(filepath.Join(dataDir, checkpointStateFile)); os.IsNotExist(stateErr) {
+			walFile, err = os.OpenFile(walPath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open WAL: %w", err)
+	}
+	if err := repairWALTail(walFile); err != nil {
+		walFile.Close()
+		return nil, fmt.Errorf("repair WAL tail: %w", err)
 	}
 
 	drives := append([]string{filepath.Join(dataDir, "volumes")}, opt.ExtraDrives...)
@@ -145,48 +173,31 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 		localVM.Close()
 		return nil, fmt.Errorf("open volume pool: %w", err)
 	}
-
-	idxPath := filepath.Join(dataDir, "index.hash")
-	hindex, err := openHashIndex(idxPath, 0)
-	if err != nil {
-		walFile.Close()
-		volumes.Close()
-		return nil, fmt.Errorf("open hash index: %w", err)
-	}
+	volumes.syncWrites = opt.Fsync == FsyncAlways
 
 	db := &BriseDB{
-		hindex:      hindex,
-		pubsub:      newPubSub(),
-		replication: newReplicationManager(),
-		volumes:     volumes,
-		walFile:     walFile,
-		walPath:     walPath,
-		walCh:       make(chan walMsg, 1024),
-		walDone:     make(chan struct{}),
-		stopCh:      make(chan struct{}),
-		fsyncMode:   opt.Fsync,
+		pubsub:       newPubSub(),
+		replication:  newReplicationManager(),
+		volumes:      volumes,
+		walFile:      walFile,
+		walPath:      walPath,
+		walCh:        make(chan walMsg, 1024),
+		walDone:      make(chan struct{}),
+		stopCh:       make(chan struct{}),
+		evictionDone: make(chan struct{}),
+		fsyncMode:    opt.Fsync,
 	}
 	for i := range db.expiry {
 		db.expiry[i] = make(map[string]time.Time)
 	}
 
-	// On first open (empty hash index), replay the WAL to rebuild it.
-	// On subsequent opens the hash index is already up-to-date.
-	if hindex.entryCount.Load() == 0 {
-		if err := db.replayWAL(); err != nil {
-			walFile.Close()
-			volumes.Close()
-			hindex.Close()
-			return nil, fmt.Errorf("replay WAL: %w", err)
+	if err := db.openCheckpoint(dataDir); err != nil {
+		db.walFile.Close()
+		volumes.local.Close()
+		if db.hindex != nil {
+			db.hindex.f.Close()
 		}
-	} else {
-		// Rebuild the in-memory expiry cache from the hash index.
-		if err := db.rebuildExpiry(); err != nil {
-			walFile.Close()
-			volumes.Close()
-			hindex.Close()
-			return nil, fmt.Errorf("rebuild expiry cache: %w", err)
-		}
+		return nil, err
 	}
 
 	go db.evictionLoop()
@@ -207,12 +218,27 @@ func (db *BriseDB) NewSession() *Session {
 }
 
 // Close stops background goroutines and closes all files.
+// Callers must stop using sessions before closing the database.
 func (db *BriseDB) Close() error {
+	db.walLifecycle.Lock()
+	defer db.walLifecycle.Unlock()
+	select {
+	case <-db.stopCh:
+		return nil
+	default:
+	}
 	close(db.stopCh)
 	<-db.walDone // wait for walFlusher to drain remaining entries and exit
-	db.volumes.Close()
-	db.hindex.Close()
-	return db.walFile.Close()
+	<-db.evictionDone
+	err := errors.Join(db.walFile.Sync(), db.hindex.sync(), db.volumes.local.sync())
+	err = errors.Join(err, db.volumes.Close(), db.hindex.f.Close(), db.walFile.Close())
+	if walErr := db.walErr.Load(); walErr != nil {
+		err = errors.Join(err, walErr.err)
+	}
+	if err != nil {
+		return err
+	}
+	return writeCheckpointState(filepath.Dir(db.walPath), "clean")
 }
 
 // rebuildExpiry scans the hash index and repopulates db.expiry for all
@@ -228,6 +254,7 @@ func (db *BriseDB) rebuildExpiry() error {
 
 // evictionLoop runs in the background and removes expired keys every second.
 func (db *BriseDB) evictionLoop() {
+	defer close(db.evictionDone)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -254,30 +281,86 @@ func (db *BriseDB) evictExpired() {
 	}
 }
 
+// repairWALTail removes an incomplete final line before replay or append.
+// Both the flusher and compaction terminate every complete WAL record with LF.
+func repairWALTail(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+
+	var block [4096]byte
+	end := size - 1
+	for end > 0 {
+		start := max(int64(0), end-int64(len(block)))
+		chunk := block[:end-start]
+		if _, err := f.ReadAt(chunk, start); err != nil {
+			return err
+		}
+		if i := bytes.LastIndexByte(chunk, '\n'); i >= 0 {
+			end = start + int64(i) + 1
+			break
+		}
+		end = start
+	}
+	if err := f.Truncate(end); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
 // replayWAL rebuilds the in-memory index from the WAL file.
-// Expired SET entries are skipped.
+// Replay retains the expiration timestamp so an expired SET still supersedes
+// any older version of the key.
 func (db *BriseDB) replayWAL() error {
 	if _, err := db.walFile.Seek(0, 0); err != nil {
 		return fmt.Errorf("seek WAL: %w", err)
 	}
-	now := time.Now()
-	scanner := bufio.NewScanner(db.walFile)
-	for scanner.Scan() {
+	decoder := json.NewDecoder(db.walFile)
+	for {
 		var op walEntry
-		if err := json.Unmarshal(scanner.Bytes(), &op); err != nil {
+		if err := decoder.Decode(&op); err != nil {
+			if err == io.EOF {
+				return nil
+			}
 			return fmt.Errorf("unmarshal WAL entry: %w", err)
 		}
-		if op.Type == "SET" && op.ExpiresAt > 0 && time.Unix(op.ExpiresAt, 0).Before(now) {
-			continue
+		if op.Type == "BATCH" {
+			for _, entry := range op.Entries {
+				if err := db.applyEntry(entry); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := db.applyEntry(op); err != nil {
+				return err
+			}
 		}
-		db.applyEntry(op)
 	}
-	return scanner.Err()
 }
 
 // Compact rewrites both the WAL and the hash index, discarding deleted and
 // expired entries. Volume files are not compacted (Phase 2 concern).
 func (db *BriseDB) Compact() error {
+	db.walLifecycle.Lock()
+	defer db.walLifecycle.Unlock()
+	select {
+	case <-db.stopCh:
+		return os.ErrClosed
+	default:
+	}
+
 	db.mu.LockAll()
 	defer db.mu.UnlockAll()
 
@@ -288,72 +371,86 @@ func (db *BriseDB) Compact() error {
 		return fmt.Errorf("compact hash index: %w", err)
 	}
 
-	// Rewrite the WAL to match the compacted index (for crash recovery).
-	f, err := os.OpenFile(db.walPath, os.O_TRUNC|os.O_WRONLY, 0644)
+	f, err := db.writeCheckpointWAL(now)
 	if err != nil {
-		return fmt.Errorf("truncate WAL: %w", err)
+		return err
 	}
-	w := bufio.NewWriter(f)
-	walErr := db.hindex.ForEach(now, func(key string, addr NeedleAddr, expiresAt int64) bool {
-		op := walEntry{
-			Type:      "SET",
-			Key:       key,
-			VolumeID:  addr.VolumeID,
-			Offset:    addr.Offset,
-			Size:      addr.Size,
-			ExpiresAt: expiresAt,
-		}
-		data, _ := json.Marshal(op)
-		w.Write(data)         //nolint:errcheck
-		w.WriteByte('\n')     //nolint:errcheck
-		return true
-	})
-	if walErr != nil {
-		f.Close()
-		return fmt.Errorf("compact WAL write: %w", walErr)
-	}
-	if err := w.Flush(); err != nil {
-		f.Close()
-		return fmt.Errorf("flush WAL: %w", err)
-	}
-	f.Close()
+	defer os.Remove(f.Name())
 
-	newWAL, err := os.OpenFile(db.walPath, os.O_APPEND|os.O_RDWR, 0644)
-	if err != nil {
-		return fmt.Errorf("reopen WAL after compact: %w", err)
-	}
-
-	// Hand the new file to the flusher goroutine. It will flush any buffered
-	// data to the old file first, then switch to newWAL atomically.
+	// The flusher owns f after the handoff.
 	done := make(chan error, 1)
-	db.walCh <- walMsg{newFile: newWAL, done: done}
+	db.walCh <- walMsg{newFile: f, done: done}
 	if err := <-done; err != nil {
 		return fmt.Errorf("swap WAL file: %w", err)
 	}
-	db.walFile.Close()
-	db.walFile = newWAL
 	return nil
+}
+
+func (db *BriseDB) writeCheckpointWAL(now time.Time) (_ *os.File, err error) {
+	f, err := os.CreateTemp(filepath.Dir(db.walPath), ".wal-compact-*")
+	if err != nil {
+		return nil, fmt.Errorf("create compacted WAL: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+
+	w := bufio.NewWriter(f)
+	encoder := json.NewEncoder(w)
+	var writeErr error
+	iterErr := db.hindex.ForEach(now, func(key string, addr NeedleAddr, expiresAt int64) bool {
+		op := walSet(key, addr, expiresAt)
+		writeErr = encoder.Encode(op)
+		return writeErr == nil
+	})
+	if iterErr != nil {
+		return nil, fmt.Errorf("read index for WAL compaction: %w", iterErr)
+	}
+	if writeErr != nil {
+		return nil, fmt.Errorf("compact WAL write: %w", writeErr)
+	}
+	if err := w.Flush(); err != nil {
+		return nil, fmt.Errorf("flush WAL: %w", err)
+	}
+	info, err := db.walFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat active WAL: %w", err)
+	}
+	if err := f.Chmod(info.Mode().Perm()); err != nil {
+		return nil, fmt.Errorf("set compacted WAL permissions: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return nil, fmt.Errorf("sync compacted WAL: %w", err)
+	}
+
+	return f, nil
 }
 
 // writeWAL enqueues a WAL entry for the flusher goroutine.
 //
 // FsyncAlways: blocks until the batch containing this entry has been fsynced.
-// FsyncEverySec / FsyncNo (fire-and-forget): enqueues the entry and returns
-// immediately without waiting for flush.  This allows concurrent writers to
-// pipeline their WAL writes rather than serialising behind the flusher.
+// FsyncEverySec / FsyncNo: individual writes return after enqueueing. Transaction
+// batches wait for the flush result before publishing their index changes.
 // Flush errors are stored in db.walErr and returned to the next caller.
 //
 // Value is stripped before writing (only the key and needle address are
 // persisted; values live in volume files).
 func (db *BriseDB) writeWAL(op walEntry) error {
+	return db.enqueueWAL(op, op.Type == "BATCH")
+}
+
+func (db *BriseDB) enqueueWAL(op walEntry, waitForFlush bool) error {
 	op.Value = "" // never persist value in WAL
+	op.Data = nil
 	data, err := json.Marshal(op)
 	if err != nil {
 		return fmt.Errorf("marshal WAL entry: %w", err)
 	}
 
-	if db.fsyncMode == FsyncAlways {
-		// Synchronous path: wait for the flusher to confirm durability.
+	if db.fsyncMode == FsyncAlways || waitForFlush {
 		done := make(chan error, 1)
 		db.walCh <- walMsg{data: data, done: done}
 		if err := <-done; err != nil {
@@ -362,11 +459,9 @@ func (db *BriseDB) writeWAL(op walEntry) error {
 		return nil
 	}
 
-	// Fire-and-forget path (FsyncEverySec / FsyncNo):
-	// Return any sticky error from the previous flush failure first.
-	if v := db.walErr.Load(); v != nil {
-		db.walErr.Store((*walError)(nil)) // clear so the next write has a chance
-		return fmt.Errorf("write WAL: %w", v.(*walError).err)
+	// Return a pending asynchronous flush error before enqueueing.
+	if v := db.walErr.Swap(nil); v != nil {
+		return fmt.Errorf("write WAL: %w", v.err)
 	}
 	db.walCh <- walMsg{data: data} // done is nil — flusher will not signal
 	return nil
@@ -441,31 +536,57 @@ func (db *BriseDB) walFlusher() {
 			writeErr = doSync()
 		case FsyncEverySec:
 			pendingSync = true
-		// FsyncNo: do nothing
+			// FsyncNo: do nothing
 		}
 		return writeErr
 	}
 
+	syncWAL := func() error {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		if db.fsyncMode != FsyncNo {
+			return doSync()
+		}
+		return nil
+	}
+
+	installWAL := func(next *os.File) error {
+		defer func() {
+			if currentFile != next {
+				next.Close()
+			}
+		}()
+		if err := syncWAL(); err != nil {
+			return fmt.Errorf("sync active WAL: %w", err)
+		}
+		dir, err := os.Open(filepath.Dir(db.walPath))
+		if err != nil {
+			return fmt.Errorf("open WAL directory: %w", err)
+		}
+		defer dir.Close()
+		if err := os.Rename(next.Name(), db.walPath); err != nil {
+			return fmt.Errorf("replace WAL: %w", err)
+		}
+
+		// Once renamed, all writes must go to next even if directory sync fails.
+		currentFile.Close()
+		currentFile = next
+		db.walFile = next
+		bw.Reset(next)
+		pendingSync = false
+		if err := dir.Sync(); err != nil {
+			return fmt.Errorf("sync WAL directory after replacement: %w", err)
+		}
+		return nil
+	}
+
 	handleSpecial := func(msg walMsg) {
 		if msg.newFile != nil {
-			// File-swap from Compact: flush + sync the old file so the new
-			// compacted WAL is durable before we start appending to it.
-			err := bw.Flush()
-			if err == nil && db.fsyncMode != FsyncNo {
-				err = doSync()
-			}
-			msg.done <- err
-			currentFile = msg.newFile
-			bw = bufio.NewWriterSize(currentFile, 64<<10)
-		} else {
-			// Zero-data barrier message: flush + sync so the caller can rely
-			// on durability (used by tests and explicit Sync() calls).
-			err := bw.Flush()
-			if err == nil && db.fsyncMode != FsyncNo {
-				err = doSync()
-			}
-			msg.done <- err
+			msg.done <- installWAL(msg.newFile)
+			return
 		}
+		msg.done <- syncWAL()
 	}
 
 	for {
@@ -490,6 +611,10 @@ func (db *BriseDB) walFlusher() {
 				select {
 				case msg := <-db.walCh:
 					if msg.newFile != nil || len(msg.data) == 0 {
+						if len(batch) > 0 {
+							signalBatch(batch, flushBatch(batch))
+							batch = nil
+						}
 						handleSpecial(msg)
 					} else {
 						batch = append(batch, msg)
@@ -535,12 +660,14 @@ func (db *BriseDB) walFlusher() {
 
 // applyEntry applies a single WAL entry to the hash index and expiry cache.
 // Must be called with mu held (or during single-threaded replay).
-func (db *BriseDB) applyEntry(op walEntry) {
+func (db *BriseDB) applyEntry(op walEntry) error {
 	si := shardIndex(op.Key)
 	switch op.Type {
 	case "SET":
-		addr := NeedleAddr{VolumeID: op.VolumeID, Offset: op.Offset, Size: op.Size}
-		db.hindex.Set(op.Key, addr, op.ExpiresAt) //nolint:errcheck
+		addr := op.needleAddr()
+		if err := db.hindex.Set(op.Key, addr, op.ExpiresAt); err != nil {
+			return err
+		}
 		if op.ExpiresAt > 0 {
 			db.expiry[si][op.Key] = time.Unix(0, op.ExpiresAt)
 		} else {
@@ -548,68 +675,109 @@ func (db *BriseDB) applyEntry(op walEntry) {
 		}
 		db.volumes.EnsureVolume(op.VolumeID) //nolint:errcheck
 	case "DELETE":
-		db.hindex.Delete(op.Key) //nolint:errcheck
+		if err := db.hindex.Delete(op.Key); err != nil {
+			return err
+		}
 		delete(db.expiry[si], op.Key)
 	}
+	return nil
 }
 
 // Snapshot returns all live keys as JSON walEntry lines (with Value populated)
 // for sending to a new replica. Reads value bytes from volume files.
 func (db *BriseDB) Snapshot() [][]byte {
-	now := time.Now()
+	result, _ := db.snapshot(nil)
+	return result
+}
 
-	// Collect index via ForEach (no db.mu needed — hindex has its own lock).
+// BeginReplication registers the live stream at the same boundary as the
+// snapshot. The caller must unregister updates, including on snapshot failure.
+func (db *BriseDB) BeginReplication(updates chan []byte) ([][]byte, <-chan struct{}, error) {
+	var stale <-chan struct{}
+	entries, err := db.snapshot(func() {
+		stale = db.replication.Register(updates)
+	})
+	return entries, stale, err
+}
+
+func (db *BriseDB) snapshot(register func()) ([][]byte, error) {
 	type snap struct {
 		key       string
 		addr      NeedleAddr
 		expiresAt int64
 	}
 	var snaps []snap
-	db.hindex.ForEach(now, func(key string, addr NeedleAddr, expiresAt int64) bool { //nolint:errcheck
+	db.mu.LockAll()
+	if register != nil {
+		register()
+	}
+	snapshotErr := db.hindex.ForEach(time.Now(), func(key string, addr NeedleAddr, expiresAt int64) bool {
 		snaps = append(snaps, snap{key, addr, expiresAt})
 		return true
 	})
+	db.mu.UnlockAll()
 
 	// Read values from volumes (no lock held)
 	result := make([][]byte, 0, len(snaps))
 	for _, s := range snaps {
 		data, err := db.volumes.Read(s.addr)
 		if err != nil {
+			if snapshotErr == nil {
+				snapshotErr = fmt.Errorf("snapshot key %q: %w", s.key, err)
+			}
 			continue
 		}
-		op := walEntry{
-			Type:      "SET",
-			Key:       s.key,
-			Value:     string(data),
-			ExpiresAt: s.expiresAt,
-		}
+		op := replicationSet(s.key, string(data), s.expiresAt)
 		b, _ := json.Marshal(op)
 		result = append(result, b)
 	}
-	return result
+	return result, snapshotErr
 }
 
-// ApplyReplicationEntry decodes a replication entry (which carries Value),
+func replicationSet(key, value string, expiresAt int64) walEntry {
+	op := walEntry{Type: "SET", Key: key, ExpiresAt: expiresAt}
+	if utf8.ValidString(value) {
+		op.Value = value
+	} else {
+		op.Data = []byte(value)
+	}
+	return op
+}
+
+// ApplyReplicationEntry decodes a replication entry (which carries Value or Data),
 // writes the value to the local volume, updates the index, and writes the WAL.
 func (db *BriseDB) ApplyReplicationEntry(data []byte) error {
 	var op walEntry
 	if err := json.Unmarshal(data, &op); err != nil {
 		return fmt.Errorf("replication: bad entry: %w", err)
 	}
+	if (op.Type != "SET" && op.Type != "DELETE") || len(op.Entries) != 0 {
+		return fmt.Errorf("replication: invalid %q entry", op.Type)
+	}
+	if err := ValidateKey(op.Key); err != nil {
+		return err
+	}
 
 	if op.Type == "SET" {
-		addr, err := db.volumes.Write([]byte(op.Value))
+		value := op.Data
+		if value == nil {
+			value = []byte(op.Value)
+		}
+		addr, err := db.volumes.Write(value)
 		if err != nil {
 			return fmt.Errorf("replication: write volume: %w", err)
 		}
 		op.VolumeID = addr.VolumeID
 		op.Offset = addr.Offset
 		op.Size = addr.Size
+		op.Checksum = addr.Checksum
 	}
 
 	db.mu.Lock(op.Key)
-	db.applyEntry(op)
-	db.mu.Unlock(op.Key)
+	defer db.mu.Unlock(op.Key)
+	if err := db.applyEntry(op); err != nil {
+		return fmt.Errorf("replication: update index: %w", err)
+	}
 	return db.writeWAL(op)
 }
 

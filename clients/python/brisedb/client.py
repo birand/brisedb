@@ -1,5 +1,6 @@
 """brisedb Python client — line-based TCP protocol."""
 
+import base64
 import queue
 import socket
 import threading
@@ -315,13 +316,13 @@ class WALEntry:
 
     op      — ``"SET"`` or ``"DELETE"``
     key     — the key
-    value   — the value (only set for ``op == "SET"``)
+    value   — text or binary bytes (only set for ``op == "SET"``)
     expires_at — Unix timestamp of expiry, or 0 for no expiry
     """
 
     __slots__ = ("op", "key", "value", "expires_at")
 
-    def __init__(self, op: str, key: str, value: str = "", expires_at: int = 0):
+    def __init__(self, op: str, key: str, value: str | bytes = "", expires_at: int = 0):
         self.op = op
         self.key = key
         self.value = value
@@ -472,10 +473,16 @@ class ReplicaConn:
         op = obj.get("Type", "")
         if op not in ("SET", "DELETE"):
             return None
+        value = obj.get("Value", "")
+        if "Data" in obj:
+            try:
+                value = base64.b64decode(obj["Data"], validate=True)
+            except (TypeError, ValueError):
+                return None
         return WALEntry(
             op=op,
             key=obj.get("Key", ""),
-            value=obj.get("Value", ""),
+            value=value,
             expires_at=obj.get("ExpiresAt", 0),
         )
 
