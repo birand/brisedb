@@ -702,6 +702,29 @@ func TestKeys(t *testing.T) {
 	})
 }
 
+func TestGlobMatchingAndWorkLimit(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, key string
+		want         bool
+	}{
+		{"*ab?*z", "xxab1yyz", true},
+		{"*ab?*z", "xxabyy", false},
+		{"**", "", true},
+		{"a?", "a", false},
+		{"a*b", "ab", true},
+	} {
+		budget := 100
+		got, err := matchGlob(tc.pattern, tc.key, &budget)
+		if err != nil || got != tc.want {
+			t.Fatalf("matchGlob(%q, %q) = %t, %v; want %t", tc.pattern, tc.key, got, err, tc.want)
+		}
+	}
+	budget := 2
+	if _, err := matchGlob("abc", "abc", &budget); err == nil {
+		t.Fatal("matching continued after its work budget")
+	}
+}
+
 func TestKeys_ExcludesExpired(t *testing.T) {
 	_, session, cleanup := setupTestDB(t)
 	defer cleanup()

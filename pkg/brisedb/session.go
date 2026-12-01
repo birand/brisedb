@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -555,20 +556,38 @@ func (s *Session) Count(value string) int {
 // Pattern supports * (any sequence) and ? (any single char).
 // Results are sorted alphabetically.
 func (s *Session) Keys(pattern string) ([]string, error) {
-	// Validate pattern first
-	if _, err := globMatch(pattern, ""); err != nil {
-		return nil, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+	now := time.Now()
+	if !strings.ContainsAny(pattern, "*?") {
+		s.db.mu.RLock(pattern)
+		_, expiresAt, ok := s.db.hindex.Get(pattern)
+		s.db.mu.RUnlock(pattern)
+		if ok && (expiresAt == 0 || !now.After(time.Unix(0, expiresAt))) {
+			return []string{pattern}, nil
+		}
+		return nil, nil
 	}
 
 	var result []string
-	err := s.db.hindex.ForEach(time.Now(), func(key string, _ NeedleAddr, _ int64) bool {
-		if matchGlob(pattern, key) {
+	budget := 4 << 20
+	var matchErr error
+	err := s.db.hindex.ForEach(now, func(key string, _ NeedleAddr, _ int64) bool {
+		matched := pattern == "*"
+		if !matched {
+			matched, matchErr = matchGlob(pattern, key, &budget)
+			if matchErr != nil {
+				return false
+			}
+		}
+		if matched {
 			result = append(result, key)
 		}
 		return true
 	})
 	if err != nil {
 		return nil, err
+	}
+	if matchErr != nil {
+		return nil, matchErr
 	}
 	sort.Strings(result)
 	return result, nil
@@ -640,37 +659,32 @@ func (s *Session) effectiveTransactionValue(key string) (string, bool) {
 // Glob matching
 // ------------------------------------------------------------------ //
 
-func globMatch(pattern, key string) (bool, error) {
-	return matchGlob(pattern, key), nil
-}
-
-func matchGlob(p, s string) bool {
-	for len(p) > 0 {
-		switch p[0] {
-		case '*':
-			for len(p) > 0 && p[0] == '*' {
-				p = p[1:]
+// matchGlob retries from the most recent star and shares a work limit across
+// all keys in the request.
+func matchGlob(pattern, key string, budget *int) (bool, error) {
+	p, k := 0, 0
+	star, start := -1, 0
+	for k < len(key) || p < len(pattern) {
+		if *budget == 0 {
+			return false, fmt.Errorf("key pattern exceeded the matching work limit")
+		}
+		*budget = *budget - 1
+		switch {
+		case p < len(pattern) && pattern[p] == '*':
+			if p == len(pattern)-1 {
+				return true, nil
 			}
-			if len(p) == 0 {
-				return true
-			}
-			for i := 0; i <= len(s); i++ {
-				if matchGlob(p, s[i:]) {
-					return true
-				}
-			}
-			return false
-		case '?':
-			if len(s) == 0 {
-				return false
-			}
-			p, s = p[1:], s[1:]
+			star, start = p, k
+			p++
+		case k < len(key) && p < len(pattern) && (pattern[p] == '?' || pattern[p] == key[k]):
+			p++
+			k++
+		case star >= 0 && start < len(key):
+			start++
+			k, p = start, star+1
 		default:
-			if len(s) == 0 || p[0] != s[0] {
-				return false
-			}
-			p, s = p[1:], s[1:]
+			return false, nil
 		}
 	}
-	return len(s) == 0
+	return true, nil
 }

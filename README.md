@@ -107,6 +107,8 @@ SCAN cursor COUNT n       → +nextCursor n
                              +key1 ...
 ```
 
+Literal `KEYS` queries use the index directly. Wildcard queries other than `*` return an error if they exceed the matching work limit.
+
 ### Transactions
 
 ```
