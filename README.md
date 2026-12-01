@@ -292,6 +292,8 @@ Use `--max-storage-bytes` on a primary, read replica, or volume server to cap th
 
 Use `GET /v1/status?storage=1` for an on-demand estimate of local volume usage. The response includes `volume_bytes`, `live_bytes`, and `reclaimable_bytes`. Concurrent writes can temporarily appear as reclaimable until they reach the index.
 
+After a clean shutdown, run `./cli reclaim-volumes --data brisedb-data` to list non-empty, unreferenced files in the default local volume directory. Add `--apply` to checkpoint the index and WAL and remove those files. The command keeps the current volume and the highest local volume ID, and refuses replicated groups or live records outside the default volume directory. Volumes containing any live record remain in place.
+
 HTTP defaults are 10 seconds for headers, two minutes to read the request, five minutes to write the response, and one minute for idle keep-alive connections. Both commands accept `--http-read-timeout` and `--http-write-timeout`. TCP listeners default to 1,024 concurrent connections, two minutes to read a command, and 30 seconds per response write. Set `--tcp-max-connections` on the primary or read replica to adjust the limit. Established Pub/Sub subscriptions and replication streams can remain idle.
 
 HTTP listeners allow 1,024 concurrent connections by default, including keep-alive connections and TLS handshakes. Set `--http-max-connections` on either server command to adjust the limit. The listener closes excess connections immediately.

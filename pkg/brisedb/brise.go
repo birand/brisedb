@@ -148,13 +148,15 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	if err != nil {
 		return nil, err
 	}
-	opened := false
-	defer func() {
-		if !opened {
-			lock.Close()
-		}
-	}()
+	db, err := openLockedDatabase(dataDir, lock, opts...)
+	if err != nil {
+		lock.Close()
+	}
+	return db, err
+}
 
+// openLockedDatabase takes ownership of lock only on success.
+func openLockedDatabase(dataDir string, lock *dblock.Lock, opts ...DBOptions) (*BriseDB, error) {
 	var opt DBOptions
 	if len(opts) > 0 {
 		opt = opts[0]
@@ -227,7 +229,6 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	go db.evictionLoop()
 	go db.walFlusher()
 
-	opened = true
 	return db, nil
 }
 
