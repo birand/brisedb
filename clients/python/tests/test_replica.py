@@ -1,10 +1,14 @@
 """Integration tests for brisedb Python ReplicaConn."""
 
 import json
+import queue
+import socket
 import time
 import threading
 
 import brisedb
+import brisedb.client as client_module
+import pytest
 
 
 # ------------------------------------------------------------------ #
@@ -19,6 +23,35 @@ def wait_for_key(client, key, expected, timeout=2.0):
             return
         time.sleep(0.02)
     raise TimeoutError(f"key {key!r} never became {expected!r}")
+
+
+def run_replica_exchange(monkeypatch, response, consume):
+    """Run a replica and a scripted primary over a local socket pair."""
+    primary, client_socket = socket.socketpair()
+    result = queue.Queue()
+    monkeypatch.setattr(client_module, "_connect", lambda *_: client_socket)
+
+    def run():
+        try:
+            result.put((consume(), None))
+        except Exception as exc:
+            result.put((None, exc))
+
+    with primary, client_socket:
+        primary.settimeout(5)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        with primary.makefile("rb") as request:
+            assert request.readline() == b"REPLICATE\n"
+        primary.sendall(response)
+        primary.shutdown(socket.SHUT_WR)
+        try:
+            value, error = result.get(timeout=5)
+        except queue.Empty:
+            pytest.fail("replica did not consume the scripted stream")
+    if error is not None:
+        raise error
+    return value
 
 
 # ------------------------------------------------------------------ #
@@ -45,6 +78,84 @@ def test_replica_snapshot(server):
 
     assert entries.get("snap_a") == "1"
     assert entries.get("snap_b") == "2"
+
+
+@pytest.mark.parametrize("delivery", ["poll", "iterator", "callback"])
+def test_replica_snapshot_larger_than_live_queue(monkeypatch, delivery):
+    snapshot_keys = [f"snapshot_{i}" for i in range(4097)]
+    expected = [*snapshot_keys, "live"]
+    snapshot = "".join(
+        "+" + json.dumps({"Type": "SET", "Key": key, "Value": "value"}) + "\n"
+        for key in snapshot_keys
+    )
+    response = (snapshot + '+READY\n+{"Type":"SET","Key":"live","Value":"new"}\n').encode()
+
+    def consume():
+        if delivery == "callback":
+            keys = []
+            finished = threading.Event()
+
+            def on_entry(entry):
+                keys.append(entry.key)
+                if len(keys) == len(expected):
+                    finished.set()
+
+            with brisedb.ReplicaConn(on_entry=on_entry):
+                assert finished.wait(timeout=3), "callback did not receive every entry"
+            return keys
+
+        with brisedb.ReplicaConn() as replica:
+            if delivery == "iterator":
+                return [entry.key for entry in replica]
+            keys = []
+            for _ in expected:
+                entry = replica.poll(timeout=2)
+                assert entry is not None, "poll timed out before receiving every entry"
+                keys.append(entry.key)
+            return keys
+
+    assert run_replica_exchange(monkeypatch, response, consume) == expected
+
+
+def test_replica_rejects_snapshot_without_ready(monkeypatch):
+    response = b'+{"Type":"SET","Key":"partial","Value":"value"}\n'
+
+    def consume():
+        with pytest.raises(brisedb.BriseDBError, match="before the snapshot was ready"):
+            brisedb.ReplicaConn()
+
+    run_replica_exchange(monkeypatch, response, consume)
+
+
+def test_replica_close_wakes_full_live_queue(monkeypatch):
+    entry = b'+{"Type":"SET","Key":"live","Value":"value"}\n'
+    final = b'+{"Type":"SET","Key":"overflow","Value":"value"}\n'
+    response = b"+READY\n" + entry * 4096 + final
+    producer_waiting = threading.Event()
+    parse = brisedb.ReplicaConn._parse
+
+    def parse_with_wait_signal(replica, payload):
+        parsed = parse(replica, payload)
+        if parsed is not None and parsed.key == "overflow":
+            wait = replica._condition.wait
+
+            def wait_and_signal(timeout=None):
+                producer_waiting.set()
+                return wait(timeout)
+
+            replica._condition.wait = wait_and_signal
+        return parsed
+
+    monkeypatch.setattr(brisedb.ReplicaConn, "_parse", parse_with_wait_signal)
+
+    def consume():
+        with brisedb.ReplicaConn() as replica:
+            assert producer_waiting.wait(timeout=3), "live queue never became full"
+            replica.close()
+            replica._thread.join(timeout=2)
+            assert not replica._thread.is_alive(), "live producer remained blocked after close"
+
+    run_replica_exchange(monkeypatch, response, consume)
 
 
 def test_replica_parses_binary_entry():

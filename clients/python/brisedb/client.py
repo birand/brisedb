@@ -4,7 +4,9 @@ import base64
 import queue
 import socket
 import ssl
+import tempfile
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 
 
@@ -412,21 +414,24 @@ class ReplicaConn:
         self._json = _json
         self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
-        self._queue: queue.Queue[WALEntry | None] = queue.Queue(maxsize=4096)
-        self._ready = threading.Event()
-        self._snapshot_complete = False
+        self._updates: deque[WALEntry] = deque()
+        self._condition = threading.Condition()
+        self._closed = False
+        self._finished = False
+        self._snapshot = None
 
-        command = f"REPLICATE {token}\n" if token else "REPLICATE\n"
-        self._sock.sendall(command.encode("utf-8"))
+        try:
+            command = f"REPLICATE {token}\n" if token else "REPLICATE\n"
+            self._sock.sendall(command.encode("utf-8"))
+            self._snapshot = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+            self._receive_snapshot()
+        except BaseException:
+            self.close()
+            self._file.close()
+            raise
 
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
-
-        # Block until the snapshot has been fully applied
-        self._ready.wait()
-        if not self._snapshot_complete:
-            self.close()
-            raise BriseDBError("replication ended before the snapshot was ready")
 
         if on_entry is not None:
             threading.Thread(
@@ -452,20 +457,42 @@ class ReplicaConn:
     def __iter__(self):
         """Yield WALEntry objects until the connection is closed."""
         while True:
-            entry = self._queue.get()
+            entry = self.poll()
             if entry is None:
                 break
             yield entry
 
     def poll(self, timeout: float | None = None) -> "WALEntry | None":
         """Return the next entry, or ``None`` if *timeout* seconds elapse."""
-        try:
-            return self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        with self._condition:
+            while self._snapshot is not None:
+                line = self._snapshot.readline()
+                if not line:
+                    self._snapshot.close()
+                    self._snapshot = None
+                    break
+                entry = self._parse(line)
+                if entry is not None:
+                    return entry
+            self._condition.wait_for(
+                lambda: self._updates or self._finished or self._closed, timeout
+            )
+            if not self._updates:
+                return None
+            entry = self._updates.popleft()
+            self._condition.notify_all()
+            return entry
 
     def close(self) -> None:
         """Close the connection to the primary."""
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            if self._snapshot is not None:
+                self._snapshot.close()
+                self._snapshot = None
+            self._condition.notify_all()
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -479,6 +506,18 @@ class ReplicaConn:
     # Internal
     # ------------------------------------------------------------------ #
 
+    def _receive_snapshot(self) -> None:
+        # Snapshot reception is completed before the caller can consume entries.
+        # A file keeps that backlog out of the bounded in-memory live queue.
+        while line := self._file.readline():
+            if line == "+READY\n":
+                self._snapshot.seek(0)
+                return
+            if not line.startswith("+") or not line.endswith("\n"):
+                break
+            self._snapshot.write(line[1:])
+        raise BriseDBError("replication ended before the snapshot was ready")
+
     def _read_loop(self) -> None:
         try:
             for line in self._file:
@@ -486,18 +525,25 @@ class ReplicaConn:
                 if not line.startswith("+"):
                     continue
                 payload = line[1:]
-                if payload == "READY":
-                    self._snapshot_complete = True
-                    self._ready.set()
-                    continue
                 entry = self._parse(payload)
-                if entry:
-                    self._queue.put(entry)
+                if entry is None:
+                    continue
+                with self._condition:
+                    self._condition.wait_for(lambda: len(self._updates) < 4096 or self._closed)
+                    if self._closed:
+                        return
+                    self._updates.append(entry)
+                    self._condition.notify_all()
         except OSError:
             pass
         finally:
-            self._ready.set()  # unblock __init__ if we never saw +READY
-            self._queue.put(None)
+            try:
+                self._file.close()
+                self._sock.close()
+            finally:
+                with self._condition:
+                    self._finished = True
+                    self._condition.notify_all()
 
     def _dispatch_loop(self, on_entry) -> None:
         for entry in self:
