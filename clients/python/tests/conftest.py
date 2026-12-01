@@ -41,13 +41,16 @@ def _free_port() -> int:
 
 
 @pytest.fixture()
-def server(tmp_path):
+def server(tmp_path, request):
     """Start a fresh brisedb server for each test; yield its (host, port)."""
     port = _free_port()
+    env = os.environ.copy()
+    env.update(getattr(request, "param", {}))
     proc = subprocess.Popen(
         [SERVER_BIN, "--addr", f"127.0.0.1:{port}", "--data", str(tmp_path)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
 
     try:

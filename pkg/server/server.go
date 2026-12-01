@@ -12,11 +12,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
 // Server accepts TCP connections and handles brisedb commands per connection.
 type Server struct {
+	tokens           access.Tokens
 	replicationToken string
 	db               *brisedb.BriseDB
 	listener         net.Listener
@@ -41,6 +43,7 @@ func NewWithReplicationToken(db *brisedb.BriseDB, addr, token string) (*Server, 
 type Options struct {
 	TLSConfig        *tls.Config
 	ReplicationToken string
+	ClientTokens     access.Tokens
 }
 
 // NewWithOptions creates a TCP server with optional TLS and replication auth.
@@ -52,7 +55,7 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 	if opts.TLSConfig != nil {
 		l = tls.NewListener(l, opts.TLSConfig.Clone())
 	}
-	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken}, nil
+	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens}, nil
 }
 
 // Start accepts connections until Shutdown is called.
@@ -153,6 +156,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		close(done)
 	}()
 
+	role := access.None
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -161,6 +165,30 @@ func (s *Server) handleConn(conn net.Conn) {
 		parts := strings.Fields(line)
 		cmd := strings.ToUpper(parts[0])
 		args := parts[1:]
+
+		if cmd == "AUTH" {
+			if !s.tokens.Enabled() || role != access.None || len(args) != 1 {
+				respond("-ERROR: authentication unavailable")
+				continue
+			}
+			role = s.tokens.Authenticate(args[0])
+			if role == access.None {
+				respond("-ERROR: invalid client token")
+			} else {
+				respond("+OK")
+			}
+			continue
+		}
+		if s.tokens.Enabled() && cmd != "REPLICATE" && cmd != "STOP" {
+			if role == access.None {
+				respond("-ERROR: authentication required")
+				continue
+			}
+			if role < commandRole(cmd) {
+				respond("-ERROR: permission denied")
+				continue
+			}
+		}
 
 		// Replica mode: only allow reads, REPLICATE is only for primary→replica handshake.
 		if s.ReadOnly {
@@ -175,6 +203,10 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		switch cmd {
 		case "REPLICATE":
+			if s.tokens.Enabled() && s.replicationToken == "" {
+				respond("-ERROR: replication is disabled")
+				return
+			}
 			if s.replicationToken != "" && (len(args) != 1 ||
 				subtle.ConstantTimeCompare([]byte(args[0]), []byte(s.replicationToken)) != 1) {
 				respond("-ERROR: replication authentication required")
@@ -361,6 +393,17 @@ func (s *Server) handleConn(conn net.Conn) {
 		default:
 			respond("-ERROR: unknown command " + cmd)
 		}
+	}
+}
+
+func commandRole(cmd string) access.Role {
+	switch cmd {
+	case "GET", "COUNT", "TTL", "KEYS", "SCAN", "SUBSCRIBE", "UNSUBSCRIBE":
+		return access.Read
+	case "SET", "DELETE", "PERSIST", "PUBLISH", "BEGIN", "COMMIT", "ROLLBACK", "END":
+		return access.Write
+	default:
+		return access.Admin
 	}
 }
 

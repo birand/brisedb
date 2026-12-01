@@ -23,6 +23,21 @@ class BriseDBError(Exception):
     """Raised when the server returns an error response."""
 
 
+def _authenticate(sock, reader, token: str) -> None:
+    if not token:
+        return
+    try:
+        if len(token) > 4096 or any(not "!" <= char <= "~" for char in token):
+            raise ValueError("invalid client token format")
+        sock.sendall(f"AUTH {token}\n".encode("ascii"))
+        if reader.readline().rstrip("\r\n") != "+OK":
+            raise BriseDBError("client authentication failed")
+    except Exception:
+        reader.close()
+        sock.close()
+        raise
+
+
 class Client:
     """Thread-safe client for a brisedb TCP server.
 
@@ -40,9 +55,11 @@ class Client:
             c.commit()
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6380, *, tls_context: ssl.SSLContext | None = None):
+    def __init__(self, host: str = "localhost", port: int = 6380, *,
+                 tls_context: ssl.SSLContext | None = None, token: str = ""):
         self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
+        _authenticate(self._sock, self._file, token)
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
@@ -235,9 +252,11 @@ class PubSubConn:
                     print(msg.channel, msg.payload)
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6380, *, tls_context: ssl.SSLContext | None = None):
+    def __init__(self, host: str = "localhost", port: int = 6380, *,
+                 tls_context: ssl.SSLContext | None = None, token: str = ""):
         self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
+        _authenticate(self._sock, self._file, token)
         self._wlock = threading.Lock()
         self._queue: queue.Queue[PubSubMessage | None] = queue.Queue(maxsize=256)
         self._thread = threading.Thread(target=self._read_loop, daemon=True)

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/birand/brisedb/pkg/access"
 )
 
 // Client is a connection to a brisedb server. Safe for concurrent use.
@@ -53,6 +55,18 @@ func dialTCP(ctx context.Context, addr string, config *tls.Config) (net.Conn, er
 // Close closes the connection.
 func (c *Client) Close() error {
 	return c.conn.Close()
+}
+
+// Auth authenticates this connection using a configured client token.
+func (c *Client) Auth(token string) error {
+	if !access.ValidToken(token) {
+		return fmt.Errorf("brisedb: invalid client token format")
+	}
+	reply, err := c.do("AUTH", token)
+	if err == nil && reply != "OK" {
+		return fmt.Errorf("brisedb: unexpected authentication response")
+	}
+	return err
 }
 
 // Set sets key to value.

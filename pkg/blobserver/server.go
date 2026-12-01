@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/birand/brisedb/internal/httpbody"
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
@@ -36,6 +37,7 @@ type Server struct {
 // Options configures the HTTP blob server.
 type Options struct {
 	MaxUploadBytes int64 // zero disables the limit
+	ClientTokens   access.Tokens
 }
 
 // New creates a Server wrapping db.
@@ -50,11 +52,49 @@ func NewWithOptions(db *brisedb.BriseDB, log *slog.Logger, opts Options) *Server
 	}
 	s := &Server{db: db, log: log, maxUploadBytes: opts.MaxUploadBytes}
 	s.mux = http.NewServeMux()
-	s.mux.HandleFunc("/v1/blobs/", s.handleBlob)
-	s.mux.HandleFunc("/v1/keys", s.handleKeys)
-	s.mux.HandleFunc("/v1/scan", s.handleScan)
-	s.mux.HandleFunc("/v1/status", s.handleStatus)
+	s.mux.HandleFunc("/v1/blobs/", func(w http.ResponseWriter, r *http.Request) {
+		required := access.Read
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			required = access.Write
+		}
+		if authorize(w, r, opts.ClientTokens, required) {
+			s.handleBlob(w, r)
+		}
+	})
+	s.mux.HandleFunc("/v1/keys", requireRole(opts.ClientTokens, access.Read, s.handleKeys))
+	s.mux.HandleFunc("/v1/scan", requireRole(opts.ClientTokens, access.Read, s.handleScan))
+	s.mux.HandleFunc("/v1/status", requireRole(opts.ClientTokens, access.Admin, s.handleStatus))
 	return s
+}
+
+func requireRole(tokens access.Tokens, role access.Role, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if authorize(w, r, tokens, role) {
+			next(w, r)
+		}
+	}
+}
+
+func authorize(w http.ResponseWriter, r *http.Request, tokens access.Tokens, required access.Role) bool {
+	if !tokens.Enabled() {
+		return true
+	}
+	role := access.None
+	if headers := r.Header.Values("Authorization"); len(headers) == 1 {
+		if scheme, token, ok := strings.Cut(headers[0], " "); ok && strings.EqualFold(scheme, "Bearer") {
+			role = tokens.Authenticate(token)
+		}
+	}
+	if role == access.None {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "client authentication required", http.StatusUnauthorized)
+		return false
+	}
+	if role < required {
+		http.Error(w, "permission denied", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // Handler returns the HTTP handler (useful for httptest).

@@ -9,10 +9,44 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
+
+func TestBlobClientRoles(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	handler := blobserver.NewWithOptions(db, nil, blobserver.Options{
+		ClientTokens: access.Tokens{Read: "read-test", Write: "write-test", Admin: "admin-test"},
+	}).Handler()
+	for _, tc := range []struct {
+		method, path, token string
+		status              int
+	}{
+		{http.MethodGet, "/v1/keys", "", http.StatusUnauthorized},
+		{http.MethodGet, "/v1/scan", "wrong", http.StatusUnauthorized},
+		{http.MethodPut, "/v1/blobs/key", "read-test", http.StatusForbidden},
+		{http.MethodPut, "/v1/blobs/key", "write-test", http.StatusCreated},
+		{http.MethodGet, "/v1/blobs/key", "read-test", http.StatusOK},
+		{http.MethodGet, "/v1/status", "write-test", http.StatusForbidden},
+		{http.MethodGet, "/v1/status", "admin-test", http.StatusOK},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("value"))
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.path, w.Code, tc.status)
+		}
+	}
+}
 
 func newTestServer(t *testing.T) (*httptest.Server, *brisedb.BriseDB) {
 	t.Helper()

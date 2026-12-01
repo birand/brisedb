@@ -44,7 +44,7 @@ type PubSubConn struct {
 
 // DialPubSub opens a dedicated pub/sub connection to addr.
 func DialPubSub(addr string) (*PubSubConn, error) {
-	return dialPubSub(addr, nil)
+	return DialPubSubWithToken(addr, "", nil)
 }
 
 // DialPubSubTLS opens a TLS connection. A nil config uses the system trust store.
@@ -52,10 +52,12 @@ func DialPubSubTLS(addr string, config *tls.Config) (*PubSubConn, error) {
 	if config == nil {
 		config = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
-	return dialPubSub(addr, config)
+	return DialPubSubWithToken(addr, "", config)
 }
 
-func dialPubSub(addr string, config *tls.Config) (*PubSubConn, error) {
+// DialPubSubWithToken authenticates before starting the subscription reader.
+// A nil TLS config opens a plaintext connection.
+func DialPubSubWithToken(addr, token string, config *tls.Config) (*PubSubConn, error) {
 	conn, err := dialTCP(context.Background(), addr, config)
 	if err != nil {
 		return nil, fmt.Errorf("brisedb pubsub: dial %s: %w", addr, err)
@@ -65,6 +67,13 @@ func dialPubSub(addr string, config *tls.Config) (*PubSubConn, error) {
 		r:    bufio.NewReader(conn),
 		msgs: make(chan PubSubMessage, 256),
 		done: make(chan struct{}),
+	}
+	if token != "" {
+		auth := &Client{conn: conn, r: p.r}
+		if err := auth.Auth(token); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	go p.readLoop()
 	return p, nil

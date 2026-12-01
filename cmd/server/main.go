@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/birand/brisedb/internal/tlsconfig"
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/config"
@@ -28,6 +29,11 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	clientTokens, err := access.FromEnv()
+	if err != nil {
+		logger.Error("invalid client token configuration", "error", err)
+		os.Exit(1)
+	}
 	tlsConfig, err := tlsconfig.ServerFromEnv()
 	if err != nil {
 		logger.Error("invalid TLS configuration", "error", err)
@@ -91,7 +97,9 @@ func main() {
 	// Start HTTP blob server if configured.
 	var blobHTTP *http.Server
 	if cfg.HTTPAddr != "" {
-		blob := blobserver.NewWithOptions(db, logger, blobserver.Options{MaxUploadBytes: cfg.MaxUploadBytes})
+		blob := blobserver.NewWithOptions(db, logger, blobserver.Options{
+			MaxUploadBytes: cfg.MaxUploadBytes, ClientTokens: clientTokens,
+		})
 		blobHTTP = &http.Server{Addr: cfg.HTTPAddr, Handler: blob.Handler(), TLSConfig: tlsConfig.Clone()}
 		go func() {
 			var err error
@@ -109,6 +117,7 @@ func main() {
 
 	srv, err := server.NewWithOptions(db, cfg.Addr, server.Options{
 		TLSConfig: tlsConfig, ReplicationToken: os.Getenv("BRISEDB_REPLICATION_TOKEN"),
+		ClientTokens: clientTokens,
 	})
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)

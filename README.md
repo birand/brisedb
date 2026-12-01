@@ -236,6 +236,10 @@ Set `BRISEDB_TLS_CERT_FILE` and `BRISEDB_TLS_KEY_FILE` to PEM files on each proc
 
 Go TCP clients can use `DialTLS`, `DialPubSubTLS`, or `DialReplicaWithOptions`. Python clients accept `tls_context=ssl.create_default_context()`, or a context created with a private CA file through `cafile=`.
 
+Set at least one of `BRISEDB_READ_TOKEN`, `BRISEDB_WRITE_TOKEN`, or `BRISEDB_ADMIN_TOKEN` on the primary to require client authentication for TCP and the blob API. Set the same options on a read replica to protect its TCP listener. Read allows queries and subscriptions. Write also allows mutations, publishing, and transactions. Admin additionally allows `COMPACT`, `VOLINFO`, and `/v1/status`. A protected primary without a replication token disables `REPLICATE`.
+
+TCP clients send `AUTH <token>` once per connection. Go clients use `Client.Auth` or `DialPubSubWithToken`. Python `Client` and `PubSubConn` accept `token=`. HTTP clients send `Authorization: Bearer <token>`. Use TLS when transmitting credentials. When all three client tokens are unset, normal client authentication is disabled.
+
 ---
 
 ## Configuration reference

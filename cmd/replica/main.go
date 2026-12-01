@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/birand/brisedb/internal/tlsconfig"
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
@@ -29,6 +30,11 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	clientTokens, err := access.FromEnv()
+	if err != nil {
+		logger.Error("invalid client token configuration", "error", err)
+		os.Exit(1)
+	}
 	listenerTLS, err := tlsconfig.ServerFromEnv()
 	if err != nil {
 		logger.Error("invalid listener TLS configuration", "error", err)
@@ -40,8 +46,9 @@ func main() {
 		os.Exit(1)
 	}
 	opts := replicaOptions{
-		listenerTLS: listenerTLS,
-		primary:     client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
+		listenerTLS:  listenerTLS,
+		clientTokens: clientTokens,
+		primary:      client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -52,8 +59,9 @@ func main() {
 }
 
 type replicaOptions struct {
-	listenerTLS *tls.Config
-	primary     client.ReplicaOptions
+	listenerTLS  *tls.Config
+	clientTokens access.Tokens
+	primary      client.ReplicaOptions
 }
 
 func runReplica(ctx context.Context, primary, addr, dataDir string, opts replicaOptions, logger *slog.Logger) error {
@@ -67,7 +75,9 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, opts replica
 		logger.Info("connecting to primary", "primary", primary)
 		rc, err := syncReplica(ctx, primary, opts.primary, db)
 		if err == nil {
-			srv, listenErr := server.NewWithOptions(db, addr, server.Options{TLSConfig: opts.listenerTLS})
+			srv, listenErr := server.NewWithOptions(db, addr, server.Options{
+				TLSConfig: opts.listenerTLS, ClientTokens: opts.clientTokens,
+			})
 			if listenErr != nil {
 				rc.Close()
 				return fmt.Errorf("listen for replica clients: %w", listenErr)

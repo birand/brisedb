@@ -19,6 +19,16 @@ def client(server):
 # Basic operations
 # ------------------------------------------------------------------ #
 
+@pytest.mark.parametrize("server", [{"BRISEDB_WRITE_TOKEN": "test-python-writer"}], indirect=True)
+def test_client_authentication(server):
+    host, port = server
+    with pytest.raises(brisedb.BriseDBError):
+        brisedb.Client(host, port, token="wrong")
+    with brisedb.Client(host, port, token="test-python-writer") as client:
+        client.set("key", "value")
+        assert client.get("key") == "value"
+
+
 def test_set_get(client):
     client.set("name", "Alice")
     assert client.get("name") == "Alice"

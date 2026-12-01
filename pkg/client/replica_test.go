@@ -13,11 +13,72 @@ import (
 	"testing"
 	"time"
 
+	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
 )
+
+func TestTCPClientRolesAndReplicationIsolation(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := server.NewWithOptions(db, "127.0.0.1:0", server.Options{
+		ClientTokens: access.Tokens{Read: "read-test", Write: "write-test", Admin: "admin-test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+
+	open := func(token string) *client.Client {
+		t.Helper()
+		conn, err := client.Dial(srv.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if token != "" {
+			if err := conn.Auth(token); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return conn
+	}
+	anonymous := open("")
+	if _, _, err := anonymous.Get("key"); err == nil {
+		t.Fatal("anonymous read accepted")
+	}
+	writer := open("write-test")
+	if err := writer.Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Compact(); err == nil {
+		t.Fatal("writer was allowed to compact")
+	}
+	reader := open("read-test")
+	if got, ok, err := reader.Get("key"); err != nil || !ok || got != "value" {
+		t.Fatalf("authorized read = %q, present = %t, error = %v", got, ok, err)
+	}
+	if err := reader.Delete("key"); err == nil {
+		t.Fatal("reader was allowed to delete")
+	}
+	if err := open("admin-test").Compact(); err != nil {
+		t.Fatal(err)
+	}
+	replica, err := client.DialReplicaWithToken(context.Background(), srv.Addr(), "admin-test", func([]byte) error {
+		t.Error("client token received a replication snapshot entry")
+		return nil
+	})
+	if err == nil {
+		replica.Close()
+		t.Fatal("replication was enabled without a replication token")
+	}
+}
 
 func TestTLSClientAndReplicaVerifyServerIdentity(t *testing.T) {
 	certServer := httptest.NewTLSServer(http.NotFoundHandler())
