@@ -256,14 +256,28 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
 
 // handleStatus returns stats about all open volume files.
 // GET /status
-// Response: JSON array of VolumeStat
+// Response: JSON array containing each volume's ID and size.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s.backend.Stats())
+	stats := s.backend.Stats()
+	// Drive and Path are useful to local callers of Backend.Stats, but exposing
+	// them over HTTP can disclose host filesystem layout.
+	type statusStat struct {
+		VolumeID uint32 `json:"vol_id"`
+		Size     uint64 `json:"size_bytes"`
+	}
+	var response []statusStat
+	if stats != nil {
+		response = make([]statusStat, len(stats))
+		for i, stat := range stats {
+			response[i] = statusStat{VolumeID: stat.VolumeID, Size: stat.Size}
+		}
+	}
+	json.NewEncoder(w).Encode(response)
 }
 
 func parseUint32(s string) (uint32, error) {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -180,9 +182,46 @@ func TestClient_ReadRange(t *testing.T) {
 }
 
 func TestServer_Status(t *testing.T) {
-	srv := volumeserver.New(&memBackend{}, nil)
+	backend := &memBackend{}
+	srv := volumeserver.New(backend, nil)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /status status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /status: %v", err)
+	}
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
+		t.Fatalf("decode /status: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("/status entries = %d, want 1", len(entries))
+	}
+	for _, field := range []string{"drive", "path"} {
+		if _, ok := entries[0][field]; ok {
+			t.Errorf("/status exposed %q: %s", field, body)
+		}
+	}
+	var volID uint32
+	var size uint64
+	if err := json.Unmarshal(entries[0]["vol_id"], &volID); err != nil || volID != 0 {
+		t.Errorf("/status vol_id = %s, want 0", entries[0]["vol_id"])
+	}
+	if err := json.Unmarshal(entries[0]["size_bytes"], &size); err != nil || size != 100 {
+		t.Errorf("/status size_bytes = %s, want 100", entries[0]["size_bytes"])
+	}
+	if got := backend.Stats()[0]; got.Drive != "/tmp" || got.Path != "/tmp/vol-0.data" {
+		t.Fatalf("backend stats changed: %+v", got)
+	}
 
 	client := volumeserver.NewClient(ts.URL)
 	stats, err := client.Stats()
@@ -191,5 +230,7 @@ func TestServer_Status(t *testing.T) {
 	}
 	if len(stats) == 0 {
 		t.Error("expected at least one stat entry")
+	} else if stats[0].VolumeID != 0 || stats[0].Size != 100 {
+		t.Errorf("Stats = %+v, want volume ID 0 and size 100", stats[0])
 	}
 }

@@ -526,19 +526,11 @@ func (s *Server) handleConn(conn net.Conn) {
 				respond("+OK")
 			}
 		case "VOLINFO":
-			// VOLINFO — returns one line per volume: +<id> <drive> <size_bytes>
+			// The middle field is reserved to preserve the legacy row shape.
 			stats := s.db.VolumeStats()
-			lines := make([]string, 0, len(stats))
+			respond(fmt.Sprintf("+%d", len(stats)))
 			for _, vi := range stats {
-				lines = append(lines, fmt.Sprintf("+%d %s %d", vi.VolumeID, vi.Drive, vi.Size))
-			}
-			if !safeTextLines(lines) {
-				respond("-ERROR: volume information cannot be represented as text lines")
-				continue
-			}
-			respond(fmt.Sprintf("+%d", len(lines)))
-			for _, line := range lines {
-				respond(line)
+				respond(fmt.Sprintf("+%d - %d", vi.VolumeID, vi.Size))
 			}
 		case "STOP":
 			respond("+OK")

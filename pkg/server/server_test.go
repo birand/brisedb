@@ -420,6 +420,27 @@ func TestTextKeyListsRejectUnrepresentableKeysBeforeHeader(t *testing.T) {
 	}
 }
 
+func TestVolumeInfoOmitsStoragePaths(t *testing.T) {
+	addr, cleanup := startTestServer(t)
+	defer cleanup()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintln(conn, "VOLINFO"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	if count, err := reader.ReadString('\n'); err != nil || count != "+1\n" {
+		t.Fatalf("VOLINFO count = %q, error = %v", count, err)
+	}
+	if row, err := reader.ReadString('\n'); err != nil || row != "+0 - 0\n" {
+		t.Fatalf("VOLINFO row = %q, error = %v", row, err)
+	}
+}
+
 func TestServerSetGet(t *testing.T) {
 	addr, cleanup := startTestServer(t)
 	defer cleanup()

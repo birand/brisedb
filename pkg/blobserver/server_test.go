@@ -430,18 +430,41 @@ func TestScan_Endpoint(t *testing.T) {
 }
 
 func TestStatus_Endpoint(t *testing.T) {
-	ts, _ := newTestServer(t)
-	resp, err := http.Get(ts.URL + "/v1/status")
+	db, err := brisedb.NewBriseDB(t.TempDir())
 	if err != nil {
-		t.Fatalf("GET /v1/status: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: want 200, got %d", resp.StatusCode)
+	defer db.Close()
+	if err := db.NewSession().SetBlob("status-test", []byte("value"), 0); err != nil {
+		t.Fatal(err)
+	}
+	stats := db.VolumeStats()
+	if len(stats) == 0 || stats[0].Drive == "" || stats[0].Path == "" {
+		t.Fatalf("expected internal volume paths, got %+v", stats)
+	}
+	w := httptest.NewRecorder()
+	blobserver.New(db, nil).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status: want 200, got %d", w.Code)
 	}
 	var result map[string]any
-	json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
 	if result["status"] != "ok" {
 		t.Errorf("status field: want ok, got %v", result["status"])
+	}
+	volumes, ok := result["volumes"].([]any)
+	if !ok || len(volumes) != len(stats) {
+		t.Fatalf("volumes = %v, want %d entries", result["volumes"], len(stats))
+	}
+	for i, entry := range volumes {
+		volume, ok := entry.(map[string]any)
+		if !ok {
+			t.Fatalf("volume %d = %v", i, entry)
+		}
+		if len(volume) != 2 || volume["vol_id"] != float64(stats[i].VolumeID) || volume["size_bytes"] != float64(stats[i].Size) {
+			t.Errorf("volume %d = %v, want only vol_id %d and size_bytes %d", i, volume, stats[i].VolumeID, stats[i].Size)
+		}
 	}
 }

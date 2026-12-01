@@ -144,7 +144,7 @@ UNSUBSCRIBE news           → +UNSUBSCRIBE news 0
 
 ```
 COMPACT    → rewrite index + WAL, reclaim space from deleted/expired keys
-VOLINFO    → list volume files: +<id> <drive> <size_bytes>
+VOLINFO    → list volumes: +<id> - <size_bytes>
 STOP       → close this connection
 ```
 
@@ -164,7 +164,9 @@ Start the HTTP server with `--http :6381` or set `http_addr` in the config file.
 | `DELETE` | `/v1/blobs/{key}` | Remove blob |
 | `GET` | `/v1/keys?pattern=*` | List keys matching glob |
 | `GET` | `/v1/scan?cursor=0&count=100` | Paginated key scan |
-| `GET` | `/v1/status` | Health check + volume stats |
+| `GET` | `/v1/status` | Health check + volume IDs and sizes |
+
+The volume-server `/status` endpoint also reports volume IDs and sizes. Storage paths are omitted from both HTTP status responses.
 
 ### Examples
 

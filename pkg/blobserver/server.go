@@ -362,13 +362,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	stats := s.db.VolumeStats()
 	type volStat struct {
 		VolumeID uint32 `json:"vol_id"`
-		Drive    string `json:"drive"`
-		Path     string `json:"path"`
 		Size     uint64 `json:"size_bytes"`
 	}
 	vs := make([]volStat, len(stats))
 	for i, v := range stats {
-		vs[i] = volStat{v.VolumeID, v.Drive, v.Path, v.Size}
+		vs[i] = volStat{VolumeID: v.VolumeID, Size: v.Size}
 	}
 	cs := s.db.CacheStats()
 	w.Header().Set("Content-Type", "application/json")
