@@ -17,6 +17,8 @@ import (
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
+const defaultMaxReplicaConnections = 8
+
 // Server accepts TCP connections and handles brisedb commands per connection.
 type Server struct {
 	readTimeout      time.Duration
@@ -31,6 +33,9 @@ type Server struct {
 	closing          bool
 	conns            map[net.Conn]struct{}
 	ReadOnly         bool // when true, write commands are rejected (replica mode)
+
+	maxReplicaConnections int
+	replicaConnections    int // guarded by mu
 }
 
 // New creates a Server bound to addr.
@@ -51,12 +56,14 @@ type Options struct {
 	ReadTimeout      time.Duration // zero uses the two-minute default
 	WriteTimeout     time.Duration // zero uses the 30-second default
 	MaxConnections   int           // zero uses the 1024-connection default
+
+	MaxReplicaConnections int // zero uses the eight-connection default
 }
 
 // NewWithOptions creates a TCP server with optional TLS and replication auth.
 func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, error) {
-	if opts.ReadTimeout < 0 || opts.WriteTimeout < 0 || opts.MaxConnections < 0 {
-		return nil, fmt.Errorf("TCP deadlines and connection limit must be non-negative")
+	if opts.ReadTimeout < 0 || opts.WriteTimeout < 0 || opts.MaxConnections < 0 || opts.MaxReplicaConnections < 0 {
+		return nil, fmt.Errorf("TCP deadlines and connection limits must be non-negative")
 	}
 	if opts.ReadTimeout == 0 {
 		opts.ReadTimeout = 2 * time.Minute
@@ -77,6 +84,7 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 	return &Server{
 		db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens,
 		readTimeout: opts.ReadTimeout, writeTimeout: opts.WriteTimeout, maxConnections: opts.MaxConnections,
+		maxReplicaConnections: opts.MaxReplicaConnections,
 	}, nil
 }
 
@@ -459,10 +467,37 @@ func commandRole(cmd string) access.Role {
 	}
 }
 
+func (s *Server) reserveReplica() bool {
+	limit := s.maxReplicaConnections
+	if limit == 0 {
+		limit = defaultMaxReplicaConnections
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.replicaConnections >= limit {
+		return false
+	}
+	s.replicaConnections++
+	return true
+}
+
+func (s *Server) releaseReplica() {
+	s.mu.Lock()
+	s.replicaConnections--
+	s.mu.Unlock()
+}
+
 // handleReplicate streams WAL entries to a replica that sent REPLICATE.
 // It first sends a snapshot of the current store, then streams live entries
 // until the connection is closed.
 func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex) {
+	respond := func(msg string) error { return s.writeLine(conn, w, wmu, msg) }
+	if !s.reserveReplica() {
+		respond("-ERROR: replication connection limit reached")
+		return
+	}
+	defer s.releaseReplica()
+
 	rm := s.db.Replication()
 
 	ch := make(chan []byte, 4096)
@@ -486,8 +521,6 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 		case <-done:
 		}
 	}()
-
-	respond := func(msg string) error { return s.writeLine(conn, w, wmu, msg) }
 
 	// Send snapshot
 	for _, entry := range snapshot {

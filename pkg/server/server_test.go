@@ -49,6 +49,63 @@ func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	}
 }
 
+func TestReplicationConnectionLimitReleasesSlot(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	srv := &Server{
+		db: db, readTimeout: 5 * time.Second, replicationToken: "replication-test",
+		maxReplicaConnections: 1,
+	}
+
+	connect := func() (net.Conn, *bufio.Reader, <-chan struct{}) {
+		t.Helper()
+		primary, client := net.Pipe()
+		done := make(chan struct{})
+		if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer close(done)
+			srv.handleConn(primary)
+		}()
+		t.Cleanup(func() {
+			client.Close()
+			<-done
+		})
+		return client, bufio.NewReader(client), done
+	}
+	check := func(conn net.Conn, reader *bufio.Reader, command, want string) {
+		t.Helper()
+		if _, err := fmt.Fprintln(conn, command); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := reader.ReadString('\n'); err != nil || line != want+"\n" {
+			t.Fatalf("reply to %q = %q, error = %v, want %q", command, line, err, want)
+		}
+	}
+
+	first, reader, firstDone := connect()
+	check(first, reader, "REPLICATE replication-test", "+READY")
+	invalid, reader, _ := connect()
+	check(invalid, reader, "REPLICATE invalid", "-ERROR: replication authentication required")
+	extra, reader, _ := connect()
+	check(extra, reader, "REPLICATE replication-test", "-ERROR: replication connection limit reached")
+	normal, reader, _ := connect()
+	check(normal, reader, "GET missing", "+nil")
+
+	first.Close()
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replication handler did not stop after disconnect")
+	}
+	next, reader, _ := connect()
+	check(next, reader, "REPLICATE replication-test", "+READY")
+}
+
 func TestTCPConnectionLimit(t *testing.T) {
 	db, err := brisedb.NewBriseDB(t.TempDir())
 	if err != nil {

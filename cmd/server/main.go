@@ -30,11 +30,12 @@ func main() {
 	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
 	httpMaxConnections := flag.Int("http-max-connections", 0, "maximum concurrent HTTP connections (0 uses the default)")
 	tcpMaxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
+	tcpMaxReplicas := flag.Int("tcp-max-replicas", 0, "maximum concurrent replica connections (0 uses the default)")
 	fsync := flag.String("fsync", "everysec", "durability mode: everysec, always, or no")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 || *tcpMaxConnections < 0 || *httpMaxConnections < 0 {
+	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 || *tcpMaxConnections < 0 || *httpMaxConnections < 0 || *tcpMaxReplicas < 0 {
 		logger.Error("HTTP timeouts must be positive and connection limits must be non-negative")
 		os.Exit(1)
 	}
@@ -124,8 +125,9 @@ func main() {
 
 	srv, err := server.NewWithOptions(db, cfg.Addr, server.Options{
 		TLSConfig: tlsConfig, ReplicationToken: os.Getenv("BRISEDB_REPLICATION_TOKEN"),
-		ClientTokens:   clientTokens,
-		MaxConnections: *tcpMaxConnections,
+		ClientTokens:          clientTokens,
+		MaxConnections:        *tcpMaxConnections,
+		MaxReplicaConnections: *tcpMaxReplicas,
 	})
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)

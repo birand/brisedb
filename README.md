@@ -228,6 +228,8 @@ With `replication_factor: 2`, every blob is written to 2 backends simultaneously
 
 The replica streams changes from the primary and serves read-only queries on its own TCP port. If the primary connection drops, the replica closes its client connections and retries. It reopens its listener after applying a fresh snapshot and removing keys absent from that snapshot.
 
+The primary allows eight concurrent replication sessions by default, including connections that are still receiving their snapshot. Set `--tcp-max-replicas` on the primary to change that limit.
+
 Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
 
 Set the same `BRISEDB_REPLICATION_TOKEN` on the primary server and its read replicas to require authentication for `REPLICATE`. Go stream consumers can use `DialReplicaWithToken` and Python consumers can pass `token=` to `ReplicaConn`.
