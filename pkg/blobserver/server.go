@@ -374,8 +374,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		vs[i] = volStat{VolumeID: v.VolumeID, Size: v.Size}
 	}
 	cs := s.db.CacheStats()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	response := map[string]any{
 		"status":  "ok",
 		"volumes": vs,
 		"cache": map[string]any{
@@ -387,7 +386,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"hit_rate":   cs.HitRate(),
 			"evictions":  cs.Evictions,
 		},
-	})
+	}
+	if r.URL.Query().Get("storage") == "1" {
+		storage, err := s.db.StorageStats()
+		if err != nil {
+			http.Error(w, "storage stats unavailable", http.StatusInternalServerError)
+			return
+		}
+		response["storage"] = storage
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
 }
 
 // ------------------------------------------------------------------ //

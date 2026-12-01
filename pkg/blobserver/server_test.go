@@ -501,6 +501,9 @@ func TestStatus_Endpoint(t *testing.T) {
 	if result["status"] != "ok" {
 		t.Errorf("status field: want ok, got %v", result["status"])
 	}
+	if _, ok := result["storage"]; ok {
+		t.Fatal("default status response unexpectedly includes storage stats")
+	}
 	volumes, ok := result["volumes"].([]any)
 	if !ok || len(volumes) != len(stats) {
 		t.Fatalf("volumes = %v, want %d entries", result["volumes"], len(stats))
@@ -512,6 +515,47 @@ func TestStatus_Endpoint(t *testing.T) {
 		}
 		if len(volume) != 2 || volume["vol_id"] != float64(stats[i].VolumeID) || volume["size_bytes"] != float64(stats[i].Size) {
 			t.Errorf("volume %d = %v, want only vol_id %d and size_bytes %d", i, volume, stats[i].VolumeID, stats[i].Size)
+		}
+	}
+}
+
+func TestStatus_StorageStatsOptIn(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.NewSession().SetBlob("storage-test", []byte("value"), 0); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	blobserver.New(db, nil).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/status?storage=1", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status: want 200, got %d: %s", w.Code, w.Body)
+	}
+	var result map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	storage, ok := result["storage"].(map[string]any)
+	if !ok {
+		t.Fatalf("storage = %v, want object", result["storage"])
+	}
+	stats, err := db.StorageStats()
+	if err != nil {
+		t.Fatalf("StorageStats: %v", err)
+	}
+	want := map[string]uint64{
+		"volume_bytes":      stats.VolumeBytes,
+		"live_bytes":        stats.LiveBytes,
+		"reclaimable_bytes": stats.ReclaimableBytes,
+	}
+	if len(storage) != len(want) {
+		t.Fatalf("storage fields = %v, want exactly %v", storage, want)
+	}
+	for key, value := range want {
+		if storage[key] != float64(value) {
+			t.Errorf("storage[%q] = %v, want %d", key, storage[key], value)
 		}
 	}
 }

@@ -290,6 +290,8 @@ Both `server` and `volume-server` accept `--max-upload-bytes`. A request over th
 
 Use `--max-storage-bytes` on a primary, read replica, or volume server to cap the total volume file bytes on that node. Zero disables the quota. Existing bytes, record headers, and outstanding writes count toward the limit. A write that exceeds it returns HTTP `507` or a TCP storage error. Deleting or replacing a key does not reclaim its old volume bytes. The quota excludes the index, WAL, and temporary files.
 
+Use `GET /v1/status?storage=1` for an on-demand estimate of local volume usage. The response includes `volume_bytes`, `live_bytes`, and `reclaimable_bytes`. Concurrent writes can temporarily appear as reclaimable until they reach the index.
+
 HTTP defaults are 10 seconds for headers, two minutes to read the request, five minutes to write the response, and one minute for idle keep-alive connections. Both commands accept `--http-read-timeout` and `--http-write-timeout`. TCP listeners default to 1,024 concurrent connections, two minutes to read a command, and 30 seconds per response write. Set `--tcp-max-connections` on the primary or read replica to adjust the limit. Established Pub/Sub subscriptions and replication streams can remain idle.
 
 HTTP listeners allow 1,024 concurrent connections by default, including keep-alive connections and TLS handshakes. Set `--http-max-connections` on either server command to adjust the limit. The listener closes excess connections immediately.
