@@ -454,6 +454,27 @@ func TestServerCount(t *testing.T) {
 	}
 }
 
+func TestServerTransaction_NestingLimit(t *testing.T) {
+	addr, cleanup := startTestServer(t)
+	defer cleanup()
+	send, closeConn := client(t, addr)
+	defer closeConn()
+	for i := 0; i < brisedb.MaxTransactionDepth; i++ {
+		if reply := send("BEGIN"); reply != "+OK" {
+			t.Fatalf("BEGIN at depth %d = %q", i, reply)
+		}
+	}
+	if reply := send("BEGIN"); !strings.HasPrefix(reply, "-transaction nesting limit") {
+		t.Fatalf("BEGIN beyond the limit = %q", reply)
+	}
+	if reply := send("ROLLBACK"); reply != "+OK" {
+		t.Fatalf("ROLLBACK = %q", reply)
+	}
+	if reply := send("BEGIN"); reply != "+OK" {
+		t.Fatalf("BEGIN after ROLLBACK = %q", reply)
+	}
+}
+
 func TestServerTransaction_Commit(t *testing.T) {
 	addr, cleanup := startTestServer(t)
 	defer cleanup()

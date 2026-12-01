@@ -461,8 +461,11 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			respond(fmt.Sprintf("+%d", ps.Publish(args[0], args[1])))
 		case "BEGIN":
-			session.BeginTransaction()
-			respond("+OK")
+			if err := session.TryBeginTransaction(); err != nil {
+				respond("-" + err.Error())
+			} else {
+				respond("+OK")
+			}
 		case "COMMIT":
 			if err := session.CommitTransaction(); err != nil {
 				respond("-" + err.Error())

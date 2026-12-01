@@ -46,7 +46,7 @@ func parseCommand(input string) (string, []string) {
 func executeCommand(db *brisedb.BriseDB, session *brisedb.Session, command string, args []string) error {
 	switch command {
 	case "BEGIN":
-		session.BeginTransaction()
+		return session.TryBeginTransaction()
 	case "ROLLBACK":
 		return session.RollbackTransaction()
 	case "COMMIT":

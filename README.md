@@ -126,6 +126,8 @@ ROLLBACK          → +OK  (discards all changes)
 
 Transactions nest — each `BEGIN` pushes a new savepoint. `COMMIT` merges into the parent transaction or the main store.
 
+TCP and local CLI sessions allow up to 64 nested transactions. `BEGIN` returns an error at the limit and leaves the existing transaction active. Embedded Go callers can use `TryBeginTransaction` to enforce the same limit.
+
 ### Pub/Sub
 
 ```

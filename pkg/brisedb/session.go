@@ -15,10 +15,23 @@ type Session struct {
 	transactions *TransactionStack
 }
 
-// BeginTransaction starts a new transaction.
-// No lock needed — the transaction stack is per-session.
+// MaxTransactionDepth is the nesting limit for checked transaction starts.
+const MaxTransactionDepth = 64
+
+// BeginTransaction starts a new transaction. Use TryBeginTransaction when
+// limiting nesting for commands supplied by external clients.
 func (s *Session) BeginTransaction() {
 	s.transactions.PushTransaction()
+}
+
+// TryBeginTransaction starts a new transaction or returns an error when the
+// session is at the nesting limit.
+func (s *Session) TryBeginTransaction() error {
+	if s.transactions.size >= MaxTransactionDepth {
+		return fmt.Errorf("transaction nesting limit of %d reached", MaxTransactionDepth)
+	}
+	s.BeginTransaction()
+	return nil
 }
 
 // CommitTransaction writes SET/DELETE changes to the parent transaction or main store.
