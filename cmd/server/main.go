@@ -28,13 +28,14 @@ func main() {
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP blob upload limit in bytes (0 = unlimited; overrides config)")
 	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
 	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
+	httpMaxConnections := flag.Int("http-max-connections", 0, "maximum concurrent HTTP connections (0 uses the default)")
 	tcpMaxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	fsync := flag.String("fsync", "everysec", "durability mode: everysec, always, or no")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 || *tcpMaxConnections < 0 {
-		logger.Error("HTTP timeouts must be positive and the TCP connection limit must be non-negative")
+	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 || *tcpMaxConnections < 0 || *httpMaxConnections < 0 {
+		logger.Error("HTTP timeouts must be positive and connection limits must be non-negative")
 		os.Exit(1)
 	}
 	clientTokens, err := access.FromEnv()
@@ -113,12 +114,7 @@ func main() {
 		blobHTTP.WriteTimeout = *httpWriteTimeout
 		blobHTTP.TLSConfig = tlsConfig.Clone()
 		go func() {
-			var err error
-			if tlsConfig == nil {
-				err = blobHTTP.ListenAndServe()
-			} else {
-				err = blobHTTP.ListenAndServeTLS("", "")
-			}
+			err := httpbody.ListenAndServe(blobHTTP, *httpMaxConnections)
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("blob server error", "error", err)
 			}

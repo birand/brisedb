@@ -66,12 +66,14 @@ type Server struct {
 	mux            *http.ServeMux
 	log            *slog.Logger
 	maxUploadBytes int64
+	maxConnections int
 }
 
 // Options configures the HTTP volume server.
 type Options struct {
 	MaxUploadBytes int64  // zero disables the limit
 	Token          string // optional bearer token required for all volume endpoints
+	MaxConnections int    // zero uses the 1024-connection default in ListenAndServe
 }
 
 // New creates a Server backed by the given Backend.
@@ -84,7 +86,7 @@ func NewWithOptions(backend Backend, log *slog.Logger, opts Options) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Server{backend: backend, log: log, maxUploadBytes: opts.MaxUploadBytes}
+	s := &Server{backend: backend, log: log, maxUploadBytes: opts.MaxUploadBytes, maxConnections: opts.MaxConnections}
 	s.mux = http.NewServeMux()
 	requireToken := func(next http.HandlerFunc) http.HandlerFunc {
 		if opts.Token == "" {
@@ -112,7 +114,7 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // ListenAndServe starts the HTTP server on addr (blocks).
 func (s *Server) ListenAndServe(addr string) error {
 	s.log.Info("volume server listening", "addr", addr)
-	return httpbody.NewServer(addr, s.mux).ListenAndServe()
+	return httpbody.ListenAndServe(httpbody.NewServer(addr, s.mux), s.maxConnections)
 }
 
 // handleWrite receives raw bytes and appends them to a volume.

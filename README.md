@@ -275,6 +275,8 @@ Both `server` and `volume-server` accept `--max-upload-bytes`. A request over th
 
 HTTP defaults are 10 seconds for headers, two minutes to read the request, five minutes to write the response, and one minute for idle keep-alive connections. Both commands accept `--http-read-timeout` and `--http-write-timeout`. TCP listeners default to 1,024 concurrent connections, two minutes to read a command, and 30 seconds per response write. Set `--tcp-max-connections` on the primary or read replica to adjust the limit. Established Pub/Sub subscriptions and replication streams can remain idle.
 
+HTTP listeners allow 1,024 concurrent connections by default, including keep-alive connections and TLS handshakes. Set `--http-max-connections` on either server command to adjust the limit. The listener closes excess connections immediately.
+
 Use `./server --fsync always` to sync new payloads on every configured volume copy before syncing the WAL and acknowledging the write. Remote volume servers must support durable-write acknowledgements. The default is `--fsync everysec`. `--fsync no` leaves WAL flushing to the OS during normal operation.
 
 ---

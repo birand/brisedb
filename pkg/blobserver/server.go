@@ -32,12 +32,14 @@ type Server struct {
 	mux            *http.ServeMux
 	log            *slog.Logger
 	maxUploadBytes int64
+	maxConnections int
 }
 
 // Options configures the HTTP blob server.
 type Options struct {
 	MaxUploadBytes int64 // zero disables the limit
 	ClientTokens   access.Tokens
+	MaxConnections int // zero uses the 1024-connection default in ListenAndServe
 }
 
 // New creates a Server wrapping db.
@@ -50,7 +52,7 @@ func NewWithOptions(db *brisedb.BriseDB, log *slog.Logger, opts Options) *Server
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Server{db: db, log: log, maxUploadBytes: opts.MaxUploadBytes}
+	s := &Server{db: db, log: log, maxUploadBytes: opts.MaxUploadBytes, maxConnections: opts.MaxConnections}
 	s.mux = http.NewServeMux()
 	s.mux.HandleFunc("/v1/blobs/", func(w http.ResponseWriter, r *http.Request) {
 		required := access.Read
@@ -103,7 +105,7 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // ListenAndServe starts the HTTP server on addr.
 func (s *Server) ListenAndServe(addr string) error {
 	s.log.Info("blob server listening", "addr", addr)
-	return httpbody.NewServer(addr, s.mux).ListenAndServe()
+	return httpbody.ListenAndServe(httpbody.NewServer(addr, s.mux), s.maxConnections)
 }
 
 // ------------------------------------------------------------------ //

@@ -27,11 +27,16 @@ func main() {
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP upload limit in bytes (0 = unlimited)")
 	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
 	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
+	httpMaxConnections := flag.Int("http-max-connections", 0, "maximum concurrent HTTP connections (0 uses the default)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 {
 		log.Error("HTTP timeouts must be positive")
+		os.Exit(1)
+	}
+	if *httpMaxConnections < 0 {
+		log.Error("HTTP connection limit must be non-negative")
 		os.Exit(1)
 	}
 	tlsConfig, err := tlsconfig.ServerFromEnv()
@@ -107,13 +112,9 @@ func main() {
 	httpServer := httpbody.NewServer(*addr, srv.Handler())
 	httpServer.ReadTimeout = *httpReadTimeout
 	httpServer.WriteTimeout = *httpWriteTimeout
+	httpServer.TLSConfig = tlsConfig
 	log.Info("volume server listening", "addr", *addr, "tls", tlsConfig != nil)
-	if tlsConfig == nil {
-		err = httpServer.ListenAndServe()
-	} else {
-		httpServer.TLSConfig = tlsConfig
-		err = httpServer.ListenAndServeTLS("", "")
-	}
+	err = httpbody.ListenAndServe(httpServer, *httpMaxConnections)
 	if err != nil {
 		log.Error("volume server error", "error", err)
 		os.Exit(1)
