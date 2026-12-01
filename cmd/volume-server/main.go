@@ -11,9 +11,11 @@ import (
 	"flag"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 
+	"github.com/birand/brisedb/internal/tlsconfig"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
@@ -26,6 +28,11 @@ func main() {
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	tlsConfig, err := tlsconfig.ServerFromEnv()
+	if err != nil {
+		log.Error("invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
 	if *maxUpload < 0 {
 		log.Error("max upload bytes must be non-negative")
 		os.Exit(1)
@@ -91,7 +98,14 @@ func main() {
 		MaxUploadBytes: *maxUpload,
 		Token:          os.Getenv("BRISEDB_VOLUME_TOKEN"),
 	})
-	if err := srv.ListenAndServe(*addr); err != nil {
+	if tlsConfig == nil {
+		err = srv.ListenAndServe(*addr)
+	} else {
+		httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), TLSConfig: tlsConfig}
+		log.Info("volume server listening with TLS", "addr", *addr)
+		err = httpServer.ListenAndServeTLS("", "")
+	}
+	if err != nil {
 		log.Error("volume server error", "error", err)
 		os.Exit(1)
 	}

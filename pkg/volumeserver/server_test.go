@@ -2,6 +2,8 @@ package volumeserver_test
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,22 @@ import (
 
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
+
+func TestVolumeClientHTTPSVerifiesCertificate(t *testing.T) {
+	ts := httptest.NewTLSServer(volumeserver.NewWithOptions(&memBackend{}, nil,
+		volumeserver.Options{Token: "https-volume-test"}).Handler())
+	defer ts.Close()
+	if _, err := volumeserver.NewClientWithTLS(ts.URL, "https-volume-test", &tls.Config{
+		RootCAs: x509.NewCertPool(),
+	}).Stats(); err == nil {
+		t.Fatal("HTTPS client trusted an unknown certificate")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ts.Certificate())
+	if _, err := volumeserver.NewClientWithTLS(ts.URL, "https-volume-test", &tls.Config{RootCAs: roots}).Stats(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestVolumeEndpointsRequireConfiguredToken(t *testing.T) {
 	backend := &memBackend{}

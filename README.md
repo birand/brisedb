@@ -232,6 +232,10 @@ Set the same `BRISEDB_REPLICATION_TOKEN` on the primary server and its read repl
 
 Set `BRISEDB_VOLUME_TOKEN` on the primary and each volume server to require bearer authentication for volume reads, writes, and status. Use separate high-entropy values for the two tokens. Empty values preserve unauthenticated operation. Tokens are sent over the configured transport, so use a trusted private network or TLS termination for these links.
 
+Set `BRISEDB_TLS_CERT_FILE` and `BRISEDB_TLS_KEY_FILE` to PEM files on each process to enable native TLS on its listeners. On the primary this covers both TCP and the HTTP blob API. Use `https://` volume URLs and set `BRISEDB_VOLUME_CA_FILE` on the primary when volume servers use a private CA. Use `replica --primary-tls` for TLS to the primary, with `--primary-ca` for a private CA. Connect using a hostname or IP covered by the certificate.
+
+Go TCP clients can use `DialTLS`, `DialPubSubTLS`, or `DialReplicaWithOptions`. Python clients accept `tls_context=ssl.create_default_context()`, or a context created with a private CA file through `cafile=`.
+
 ---
 
 ## Configuration reference

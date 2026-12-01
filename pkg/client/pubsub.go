@@ -2,6 +2,8 @@ package client
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"strings"
@@ -42,7 +44,19 @@ type PubSubConn struct {
 
 // DialPubSub opens a dedicated pub/sub connection to addr.
 func DialPubSub(addr string) (*PubSubConn, error) {
-	conn, err := net.Dial("tcp", addr)
+	return dialPubSub(addr, nil)
+}
+
+// DialPubSubTLS opens a TLS connection. A nil config uses the system trust store.
+func DialPubSubTLS(addr string, config *tls.Config) (*PubSubConn, error) {
+	if config == nil {
+		config = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return dialPubSub(addr, config)
+}
+
+func dialPubSub(addr string, config *tls.Config) (*PubSubConn, error) {
+	conn, err := dialTCP(context.Background(), addr, config)
 	if err != nil {
 		return nil, fmt.Errorf("brisedb pubsub: dial %s: %w", addr, err)
 	}

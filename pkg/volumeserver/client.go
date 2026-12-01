@@ -3,6 +3,7 @@ package volumeserver
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,6 +31,11 @@ func NewClient(baseURL string) *Client {
 
 // NewClientWithToken sends a bearer token to the configured volume server.
 func NewClientWithToken(baseURL, token string) *Client {
+	return NewClientWithTLS(baseURL, token, nil)
+}
+
+// NewClientWithTLS configures trust for HTTPS volume requests.
+func NewClientWithTLS(baseURL, token string, config *tls.Config) *Client {
 	t := &http.Transport{
 		// Allow up to 64 idle keep-alive connections to this one server so
 		// concurrent replicated writes don't queue behind each other.
@@ -40,6 +46,9 @@ func NewClientWithToken(baseURL, token string) *Client {
 		// Standard dial / TLS timeouts.
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableCompression:    true, // blobs are already binary; compression wastes CPU
+	}
+	if config != nil {
+		t.TLSClientConfig = config.Clone()
 	}
 	client := &Client{
 		baseURL: baseURL,

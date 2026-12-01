@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +32,18 @@ func DialReplicaContext(ctx context.Context, primaryAddr string, applyFn func([]
 
 // DialReplicaWithToken authenticates the replication handshake when a token is set.
 func DialReplicaWithToken(ctx context.Context, primaryAddr, token string, applyFn func([]byte) error) (*ReplicaConn, error) {
+	return DialReplicaWithOptions(ctx, primaryAddr, ReplicaOptions{Token: token}, applyFn)
+}
+
+// ReplicaOptions configures authentication and TLS for the primary connection.
+type ReplicaOptions struct {
+	Token     string
+	TLSConfig *tls.Config
+}
+
+// DialReplicaWithOptions applies the snapshot over the configured transport.
+func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts ReplicaOptions, applyFn func([]byte) error) (*ReplicaConn, error) {
+	token := opts.Token
 	command := "REPLICATE\n"
 	if token != "" {
 		if strings.IndexFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
@@ -38,8 +51,7 @@ func DialReplicaWithToken(ctx context.Context, primaryAddr, token string, applyF
 		}
 		command = "REPLICATE " + token + "\n"
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", primaryAddr)
+	conn, err := dialTCP(ctx, primaryAddr, opts.TLSConfig)
 	if err != nil {
 		return nil, fmt.Errorf("replica: dial %s: %w", primaryAddr, err)
 	}

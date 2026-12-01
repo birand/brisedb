@@ -46,7 +46,8 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 	dir := t.TempDir()
 	done := make(chan error, 1)
 	go func() {
-		done <- runReplica(ctx, primary.Addr().String(), "127.0.0.1:0", dir, "replica-test-token", logger)
+		opts := replicaOptions{primary: client.ReplicaOptions{Token: "replica-test-token"}}
+		done <- runReplica(ctx, primary.Addr().String(), "127.0.0.1:0", dir, opts, logger)
 	}()
 	defer func() {
 		cancel()

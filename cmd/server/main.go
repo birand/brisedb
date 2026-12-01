@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/birand/brisedb/internal/tlsconfig"
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/config"
@@ -27,6 +28,16 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	tlsConfig, err := tlsconfig.ServerFromEnv()
+	if err != nil {
+		logger.Error("invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
+	volumeTLS, err := tlsconfig.Client(false, os.Getenv("BRISEDB_VOLUME_CA_FILE"))
+	if err != nil {
+		logger.Error("invalid volume TLS configuration", "error", err)
+		os.Exit(1)
+	}
 	var fsyncMode brisedb.FsyncMode
 	switch *fsync {
 	case "everysec":
@@ -66,6 +77,7 @@ func main() {
 		ExtraDrives:       cfg.Drives,
 		VolumeServers:     cfg.VolumeServers,
 		VolumeToken:       os.Getenv("BRISEDB_VOLUME_TOKEN"),
+		VolumeTLSConfig:   volumeTLS,
 		MaxVolumeSize:     cfg.MaxVolumeSize,
 		ReplicationFactor: cfg.ReplicationFactor,
 		CacheSize:         cfg.CacheSize,
@@ -80,16 +92,24 @@ func main() {
 	var blobHTTP *http.Server
 	if cfg.HTTPAddr != "" {
 		blob := blobserver.NewWithOptions(db, logger, blobserver.Options{MaxUploadBytes: cfg.MaxUploadBytes})
-		blobHTTP = &http.Server{Addr: cfg.HTTPAddr, Handler: blob.Handler()}
+		blobHTTP = &http.Server{Addr: cfg.HTTPAddr, Handler: blob.Handler(), TLSConfig: tlsConfig.Clone()}
 		go func() {
-			if err := blobHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			var err error
+			if tlsConfig == nil {
+				err = blobHTTP.ListenAndServe()
+			} else {
+				err = blobHTTP.ListenAndServeTLS("", "")
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("blob server error", "error", err)
 			}
 		}()
 		logger.Info("blob server listening", "addr", cfg.HTTPAddr)
 	}
 
-	srv, err := server.NewWithReplicationToken(db, cfg.Addr, os.Getenv("BRISEDB_REPLICATION_TOKEN"))
+	srv, err := server.NewWithOptions(db, cfg.Addr, server.Options{
+		TLSConfig: tlsConfig, ReplicationToken: os.Getenv("BRISEDB_REPLICATION_TOKEN"),
+	})
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)
 		os.Exit(1)

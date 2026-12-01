@@ -3,6 +3,8 @@ package client
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"strconv"
@@ -20,11 +22,32 @@ type Client struct {
 
 // Dial connects to a brisedb server at addr (e.g. "localhost:6380").
 func Dial(addr string) (*Client, error) {
-	conn, err := net.Dial("tcp", addr)
+	return dialClient(addr, nil)
+}
+
+// DialTLS connects using TLS. A nil config uses the system trust store.
+func DialTLS(addr string, config *tls.Config) (*Client, error) {
+	if config == nil {
+		config = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return dialClient(addr, config)
+}
+
+func dialClient(addr string, config *tls.Config) (*Client, error) {
+	conn, err := dialTCP(context.Background(), addr, config)
 	if err != nil {
 		return nil, fmt.Errorf("brisedb: dial %s: %w", addr, err)
 	}
 	return &Client{conn: conn, r: bufio.NewReader(conn)}, nil
+}
+
+func dialTCP(ctx context.Context, addr string, config *tls.Config) (net.Conn, error) {
+	if config != nil {
+		dialer := tls.Dialer{Config: config}
+		return dialer.DialContext(ctx, "tcp", addr)
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, "tcp", addr)
 }
 
 // Close closes the connection.

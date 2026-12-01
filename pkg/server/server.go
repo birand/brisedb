@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"crypto/subtle"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -33,11 +34,25 @@ func New(db *brisedb.BriseDB, addr string) (*Server, error) {
 
 // NewWithReplicationToken optionally requires a token for REPLICATE.
 func NewWithReplicationToken(db *brisedb.BriseDB, addr, token string) (*Server, error) {
+	return NewWithOptions(db, addr, Options{ReplicationToken: token})
+}
+
+// Options configures protection for TCP connections and replication.
+type Options struct {
+	TLSConfig        *tls.Config
+	ReplicationToken string
+}
+
+// NewWithOptions creates a TCP server with optional TLS and replication auth.
+func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
-	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: token}, nil
+	if opts.TLSConfig != nil {
+		l = tls.NewListener(l, opts.TLSConfig.Clone())
+	}
+	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken}, nil
 }
 
 // Start accepts connections until Shutdown is called.

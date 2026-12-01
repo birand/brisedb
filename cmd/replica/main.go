@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/birand/brisedb/internal/tlsconfig"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
@@ -22,18 +24,39 @@ func main() {
 	primary := flag.String("primary", "localhost:6380", "address of the primary brisedb server")
 	addr := flag.String("addr", ":6381", "TCP address for this replica to listen on")
 	dataDir := flag.String("data", "replica-data", "replica database directory")
+	primaryTLS := flag.Bool("primary-tls", false, "connect to the primary over TLS")
+	primaryCA := flag.String("primary-ca", "", "PEM trust roots for primary TLS (implies --primary-tls)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	listenerTLS, err := tlsconfig.ServerFromEnv()
+	if err != nil {
+		logger.Error("invalid listener TLS configuration", "error", err)
+		os.Exit(1)
+	}
+	upstreamTLS, err := tlsconfig.Client(*primaryTLS, *primaryCA)
+	if err != nil {
+		logger.Error("invalid primary TLS configuration", "error", err)
+		os.Exit(1)
+	}
+	opts := replicaOptions{
+		listenerTLS: listenerTLS,
+		primary:     client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	if err := runReplica(ctx, *primary, *addr, *dataDir, os.Getenv("BRISEDB_REPLICATION_TOKEN"), logger); err != nil {
+	if err := runReplica(ctx, *primary, *addr, *dataDir, opts, logger); err != nil {
 		logger.Error("replica stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func runReplica(ctx context.Context, primary, addr, dataDir, token string, logger *slog.Logger) error {
+type replicaOptions struct {
+	listenerTLS *tls.Config
+	primary     client.ReplicaOptions
+}
+
+func runReplica(ctx context.Context, primary, addr, dataDir string, opts replicaOptions, logger *slog.Logger) error {
 	db, err := brisedb.NewBriseDB(dataDir)
 	if err != nil {
 		return fmt.Errorf("open replica database: %w", err)
@@ -42,9 +65,9 @@ func runReplica(ctx context.Context, primary, addr, dataDir, token string, logge
 
 	for ctx.Err() == nil {
 		logger.Info("connecting to primary", "primary", primary)
-		rc, err := syncReplica(ctx, primary, token, db)
+		rc, err := syncReplica(ctx, primary, opts.primary, db)
 		if err == nil {
-			srv, listenErr := server.New(db, addr)
+			srv, listenErr := server.NewWithOptions(db, addr, server.Options{TLSConfig: opts.listenerTLS})
 			if listenErr != nil {
 				rc.Close()
 				return fmt.Errorf("listen for replica clients: %w", listenErr)
@@ -67,7 +90,7 @@ func runReplica(ctx context.Context, primary, addr, dataDir, token string, logge
 	return nil
 }
 
-func syncReplica(ctx context.Context, primary, token string, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
+func syncReplica(ctx context.Context, primary string, opts client.ReplicaOptions, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
 	session := db.NewSession()
 	keys, err := session.Keys("*")
 	if err != nil {
@@ -78,7 +101,7 @@ func syncReplica(ctx context.Context, primary, token string, db *brisedb.BriseDB
 		missing[key] = struct{}{}
 	}
 
-	rc, err := client.DialReplicaWithToken(ctx, primary, token, func(entry []byte) error {
+	rc, err := client.DialReplicaWithOptions(ctx, primary, opts, func(entry []byte) error {
 		var metadata struct {
 			Type string
 			Key  string

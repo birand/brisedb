@@ -3,8 +3,20 @@
 import base64
 import queue
 import socket
+import ssl
 import threading
 from dataclasses import dataclass, field
+
+
+def _connect(host: str, port: int, tls_context: ssl.SSLContext | None):
+    conn = socket.create_connection((host, port))
+    if tls_context is None:
+        return conn
+    try:
+        return tls_context.wrap_socket(conn, server_hostname=host)
+    except Exception:
+        conn.close()
+        raise
 
 
 class BriseDBError(Exception):
@@ -28,8 +40,8 @@ class Client:
             c.commit()
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6380):
-        self._sock = socket.create_connection((host, port))
+    def __init__(self, host: str = "localhost", port: int = 6380, *, tls_context: ssl.SSLContext | None = None):
+        self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
         self._lock = threading.Lock()
 
@@ -223,8 +235,8 @@ class PubSubConn:
                     print(msg.channel, msg.payload)
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6380):
-        self._sock = socket.create_connection((host, port))
+    def __init__(self, host: str = "localhost", port: int = 6380, *, tls_context: ssl.SSLContext | None = None):
+        self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
         self._wlock = threading.Lock()
         self._queue: queue.Queue[PubSubMessage | None] = queue.Queue(maxsize=256)
@@ -372,13 +384,14 @@ class ReplicaConn:
         *,
         on_entry=None,
         token: str = "",
+        tls_context: ssl.SSLContext | None = None,
     ):
         import json as _json
 
         if any(char.isspace() or not char.isprintable() for char in token):
             raise ValueError("replica token must not contain spaces or control characters")
         self._json = _json
-        self._sock = socket.create_connection((host, port))
+        self._sock = _connect(host, port, tls_context)
         self._file = self._sock.makefile("r", encoding="utf-8")
         self._queue: queue.Queue[WALEntry | None] = queue.Queue(maxsize=4096)
         self._ready = threading.Event()

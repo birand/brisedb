@@ -3,6 +3,7 @@ package brisedb
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,6 +111,8 @@ type DBOptions struct {
 	VolumeServers []string
 	// VolumeToken authenticates requests to the configured volume servers.
 	VolumeToken string
+	// VolumeTLSConfig configures trust for HTTPS volume servers.
+	VolumeTLSConfig *tls.Config
 
 	// ReplicationFactor controls how many copies of each blob are stored
 	// across the available backends. 1 = no replication (default).
@@ -166,7 +169,7 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	// Build remote volume server clients.
 	remotes := make([]*volumeserver.Client, 0, len(opt.VolumeServers))
 	for _, url := range opt.VolumeServers {
-		remotes = append(remotes, volumeserver.NewClientWithToken(url, opt.VolumeToken))
+		remotes = append(remotes, volumeserver.NewClientWithTLS(url, opt.VolumeToken, opt.VolumeTLSConfig))
 	}
 
 	volumes, err := newVolumePool(localVM, remotes, dataDir, opt.ReplicationFactor, opt.CacheSize)

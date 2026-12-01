@@ -3,6 +3,8 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,58 @@ import (
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
 )
+
+func TestTLSClientAndReplicaVerifyServerIdentity(t *testing.T) {
+	certServer := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certServer.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(certServer.Certificate())
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := server.NewWithOptions(db, "127.0.0.1:0", server.Options{
+		TLSConfig:        &tls.Config{Certificates: certServer.TLS.Certificates, MinVersion: tls.VersionTLS12},
+		ReplicationToken: "test-replica-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	trusted := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	conn, err := client.DialTLS(srv.Addr(), trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	entries := 0
+	replica, err := client.DialReplicaWithOptions(context.Background(), srv.Addr(),
+		client.ReplicaOptions{TLSConfig: trusted, Token: "test-replica-token"}, func([]byte) error {
+			entries++
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	if entries != 1 {
+		t.Fatalf("TLS replica received %d entries, want 1", entries)
+	}
+	for _, cfg := range []*tls.Config{
+		{RootCAs: x509.NewCertPool()},
+		{RootCAs: roots, ServerName: "wrong.example"},
+	} {
+		if conn, err := client.DialTLS(srv.Addr(), cfg); err == nil {
+			conn.Close()
+			t.Fatal("TLS accepted an untrusted server identity")
+		}
+	}
+}
 
 func TestReplicationRequiresConfiguredToken(t *testing.T) {
 	db, err := brisedb.NewBriseDB(t.TempDir())
