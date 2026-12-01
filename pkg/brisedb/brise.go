@@ -691,52 +691,85 @@ func (db *BriseDB) applyEntry(op walEntry) error {
 // Snapshot returns all live keys as JSON walEntry lines (with Value populated)
 // for sending to a new replica. Reads value bytes from volume files.
 func (db *BriseDB) Snapshot() [][]byte {
-	result, _ := db.snapshot(nil)
+	snapshot, err := db.captureSnapshot(nil)
+	result, _ := snapshot.collect(err)
 	return result
 }
 
 // BeginReplication registers the live stream at the same boundary as the
 // snapshot. The caller must unregister updates, including on snapshot failure.
 func (db *BriseDB) BeginReplication(updates chan []byte) ([][]byte, <-chan struct{}, error) {
-	var stale <-chan struct{}
-	entries, err := db.snapshot(func() {
-		stale = db.replication.Register(updates)
-	})
+	snapshot, stale, err := db.BeginReplicationStream(updates)
+	entries, err := snapshot.collect(err)
 	return entries, stale, err
 }
 
-func (db *BriseDB) snapshot(register func()) ([][]byte, error) {
-	type snap struct {
-		key       string
-		addr      NeedleAddr
-		expiresAt int64
-	}
-	var snaps []snap
+// BeginReplicationStream captures a snapshot and registers updates at the same
+// write boundary. The caller owns the registration, even on capture failure.
+func (db *BriseDB) BeginReplicationStream(updates chan []byte) (*ReplicationSnapshot, <-chan struct{}, error) {
+	var stale <-chan struct{}
+	snapshot, err := db.captureSnapshot(func() {
+		stale = db.replication.Register(updates)
+	})
+	return snapshot, stale, err
+}
+
+type snapshotRecord struct {
+	key       string
+	addr      NeedleAddr
+	expiresAt int64
+}
+
+// ReplicationSnapshot iterates through immutable value addresses one at a time.
+type ReplicationSnapshot struct {
+	volumes *VolumePool
+	records []snapshotRecord
+}
+
+func (db *BriseDB) captureSnapshot(register func()) (*ReplicationSnapshot, error) {
+	snapshot := &ReplicationSnapshot{volumes: db.volumes}
 	db.mu.LockAll()
+	defer db.mu.UnlockAll()
 	if register != nil {
 		register()
 	}
 	snapshotErr := db.hindex.ForEach(time.Now(), func(key string, addr NeedleAddr, expiresAt int64) bool {
-		snaps = append(snaps, snap{key, addr, expiresAt})
+		snapshot.records = append(snapshot.records, snapshotRecord{key, addr, expiresAt})
 		return true
 	})
-	db.mu.UnlockAll()
+	return snapshot, snapshotErr
+}
 
-	// Read values from volumes (no lock held)
-	result := make([][]byte, 0, len(snaps))
-	for _, s := range snaps {
-		data, err := db.volumes.Read(s.addr)
+// Next loads and encodes one record. It returns io.EOF after the last record.
+func (s *ReplicationSnapshot) Next() ([]byte, error) {
+	if len(s.records) == 0 {
+		return nil, io.EOF
+	}
+	record := s.records[0]
+	s.records[0] = snapshotRecord{}
+	s.records = s.records[1:]
+	data, err := s.volumes.readData(record.addr, 0, record.addr.Size, nil)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot key %q: %w", record.key, err)
+	}
+	return json.Marshal(replicationSet(record.key, string(data), record.expiresAt))
+}
+
+func (s *ReplicationSnapshot) collect(snapshotErr error) ([][]byte, error) {
+	result := make([][]byte, 0, len(s.records))
+	for {
+		entry, err := s.Next()
+		if err == io.EOF {
+			return result, snapshotErr
+		}
 		if err != nil {
 			if snapshotErr == nil {
-				snapshotErr = fmt.Errorf("snapshot key %q: %w", s.key, err)
+				snapshotErr = err
 			}
 			continue
 		}
-		op := replicationSet(s.key, string(data), s.expiresAt)
-		b, _ := json.Marshal(op)
-		result = append(result, b)
+		result = append(result, entry)
 	}
-	return result, snapshotErr
 }
 
 func replicationSet(key, value string, expiresAt int64) walEntry {

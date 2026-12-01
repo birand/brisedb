@@ -206,10 +206,14 @@ func (p *VolumePool) Read(addr NeedleAddr) ([]byte, error) {
 }
 
 func (p *VolumePool) readRange(addr NeedleAddr, start, length uint64) ([]byte, error) {
+	return p.readData(addr, start, length, p.cache)
+}
+
+func (p *VolumePool) readData(addr NeedleAddr, start, length uint64, cache *lruCache) ([]byte, error) {
 	full := start == 0 && length == addr.Size
 	// Cache lookup — no lock needed, lruCache is internally synchronized.
-	if p.cache != nil {
-		if data, ok := p.cache.get(addr); ok {
+	if cache != nil {
+		if data, ok := cache.get(addr); ok {
 			return data[start : start+length], nil
 		}
 	}
@@ -251,8 +255,8 @@ func (p *VolumePool) readRange(addr NeedleAddr, start, length uint64) ([]byte, e
 	}
 
 	// Populate cache for future reads.
-	if full && p.cache != nil {
-		p.cache.set(addr, data)
+	if full && cache != nil {
+		cache.set(addr, data)
 	}
 	return data, nil
 }

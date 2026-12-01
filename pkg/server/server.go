@@ -501,7 +501,7 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 	rm := s.db.Replication()
 
 	ch := make(chan []byte, 4096)
-	snapshot, stale, err := s.db.BeginReplication(ch)
+	snapshot, stale, err := s.db.BeginReplicationStream(ch)
 	defer rm.Unregister(ch)
 	if err != nil {
 		return
@@ -513,6 +513,7 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 	}
 	done := make(chan struct{})
 	defer close(done)
+	defer conn.Close()
 	go func() {
 		select {
 		case <-stale:
@@ -522,8 +523,28 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 		}
 	}()
 
-	// Send snapshot
-	for _, entry := range snapshot {
+	connClosed := make(chan struct{})
+	go func() {
+		io.Copy(io.Discard, conn)
+		close(connClosed)
+	}()
+
+sendSnapshot:
+	for {
+		select {
+		case <-stale:
+			return
+		case <-connClosed:
+			return
+		default:
+		}
+		entry, err := snapshot.Next()
+		switch {
+		case err == io.EOF:
+			break sendSnapshot
+		case err != nil:
+			return
+		}
 		if err := respond("+" + string(entry)); err != nil {
 			return
 		}
@@ -534,13 +555,6 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 	}
 
 	// Drain any entries that arrived during snapshot, then stream live ones.
-	// A separate goroutine detects when the replica closes the connection.
-	connClosed := make(chan struct{})
-	go func() {
-		io.Copy(io.Discard, conn)
-		close(connClosed)
-	}()
-
 	for {
 		select {
 		case entry := <-ch:

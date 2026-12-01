@@ -2,8 +2,12 @@ package server
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +15,127 @@ import (
 
 	"github.com/birand/brisedb/pkg/brisedb"
 )
+
+type firstWriteGate struct {
+	net.Conn
+	once sync.Once
+	gate <-chan struct{}
+}
+
+func (c *firstWriteGate) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.once.Do(func() { <-c.gate })
+	return n, err
+}
+
+func TestReplicationStreamsSnapshotBeforeLiveUpdates(t *testing.T) {
+	t.Run("live update follows snapshot", func(t *testing.T) {
+		testReplicationSnapshotStream(t, false)
+	})
+	t.Run("unreadable record aborts snapshot", func(t *testing.T) {
+		testReplicationSnapshotStream(t, true)
+	})
+}
+
+func testReplicationSnapshotStream(t *testing.T, corruptNext bool) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	session := db.NewSession()
+	keys := []string{"first", "second"}
+	for _, key := range keys {
+		if err := session.Set(key, "old"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primary, replica := net.Pipe()
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	done := make(chan struct{})
+	srv := &Server{db: db, readTimeout: 5 * time.Second}
+	go func() {
+		defer close(done)
+		srv.handleConn(&firstWriteGate{Conn: primary, gate: gate})
+	}()
+	defer func() {
+		release()
+		replica.Close()
+		<-done
+	}()
+	if err := replica.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(replica, "REPLICATE"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(replica)
+	readEntry := func() (key, value string) {
+		t.Helper()
+		line, err := reader.ReadString('\n')
+		if err != nil || !strings.HasPrefix(line, "+") {
+			t.Fatalf("snapshot entry = %q, error = %v", line, err)
+		}
+		var entry struct {
+			Key, Value string
+		}
+		if err := json.Unmarshal([]byte(line[1:]), &entry); err != nil {
+			t.Fatal(err)
+		}
+		return entry.Key, entry.Value
+	}
+	first, value := readEntry()
+	if (first != keys[0] && first != keys[1]) || value != "old" {
+		t.Fatalf("first snapshot entry = (%q, %q)", first, value)
+	}
+	other := keys[0]
+	if first == other {
+		other = keys[1]
+	}
+	if corruptNext {
+		meta, ok := session.GetBlobMeta(other)
+		if !ok {
+			t.Fatalf("no address for snapshot key %q", other)
+		}
+		var volumePath string
+		for _, info := range db.VolumeStats() {
+			if info.VolumeID == meta.Addr.VolumeID {
+				volumePath = info.Path
+				break
+			}
+		}
+		file, err := os.OpenFile(volumePath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteAt([]byte("bad"), int64(meta.Addr.Offset)+8); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if line, err := reader.ReadString('\n'); line != "" || !errors.Is(err, io.EOF) {
+			t.Fatalf("incomplete snapshot continued with %q, error = %v", line, err)
+		}
+		return
+	}
+	if err := session.Set(first, "new"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if key, value := readEntry(); key != other || value != "old" {
+		t.Fatalf("remaining snapshot entry = (%q, %q), want (%q, old)", key, value, other)
+	}
+	if line, err := reader.ReadString('\n'); err != nil || line != "+READY\n" {
+		t.Fatalf("snapshot terminator = %q, error = %v", line, err)
+	}
+	if key, value := readEntry(); key != first || value != "new" {
+		t.Fatalf("queued update = (%q, %q), want (%q, new)", key, value, first)
+	}
+}
 
 func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	db, err := brisedb.NewBriseDB(t.TempDir())

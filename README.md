@@ -230,6 +230,8 @@ The replica streams changes from the primary and serves read-only queries on its
 
 The primary allows eight concurrent replication sessions by default, including connections that are still receiving their snapshot. Set `--tcp-max-replicas` on the primary to change that limit.
 
+The primary captures keys and their volume addresses at the snapshot boundary, then reads and sends one value at a time without populating the blob cache. The replica connection closes if a snapshot record cannot be read. Snapshot metadata and the largest individual record still determine the memory required for a session.
+
 Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
 
 Set the same `BRISEDB_REPLICATION_TOKEN` on the primary server and its read replicas to require authentication for `REPLICATE`. Go stream consumers can use `DialReplicaWithToken` and Python consumers can pass `token=` to `ReplicaConn`.
