@@ -26,6 +26,7 @@ func main() {
 	dataDir := flag.String("data", "", "database directory (overrides config)")
 	httpAddr := flag.String("http", "", "HTTP blob API address (e.g. :6381); empty = disabled")
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP blob upload limit in bytes (0 = unlimited; overrides config)")
+	maxStorageBytes := flag.Uint64("max-storage-bytes", 0, "maximum total volume file storage in bytes (0 = unlimited)")
 	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
 	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
 	httpMaxConnections := flag.Int("http-max-connections", 0, "maximum concurrent HTTP connections (0 uses the default)")
@@ -96,6 +97,7 @@ func main() {
 		VolumeToken:       os.Getenv("BRISEDB_VOLUME_TOKEN"),
 		VolumeTLSConfig:   volumeTLS,
 		MaxVolumeSize:     cfg.MaxVolumeSize,
+		MaxStorageBytes:   *maxStorageBytes,
 		ReplicationFactor: cfg.ReplicationFactor,
 		CacheSize:         cfg.CacheSize,
 		Fsync:             fsyncMode,

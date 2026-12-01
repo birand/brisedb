@@ -207,6 +207,53 @@ func TestBlob_UploadLimitPreservesExistingBlob(t *testing.T) {
 	}
 }
 
+func TestBlob_StorageQuotaReturns507(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir(), brisedb.DBOptions{MaxStorageBytes: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	handler := blobserver.New(db, nil).Handler()
+	for _, tc := range []struct {
+		body string
+		code int
+	}{{"kept", http.StatusCreated}, {"next", http.StatusInsufficientStorage}} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/v1/blobs/key", strings.NewReader(tc.body)))
+		if w.Code != tc.code {
+			t.Fatalf("PUT: status = %d, want %d", w.Code, tc.code)
+		}
+	}
+	if got, ok := db.NewSession().Get("key"); !ok || got != "kept" {
+		t.Fatalf("stored value after rejected overwrite = %q, present = %t", got, ok)
+	}
+}
+
+func TestBlob_RemoteStorageQuotaReturns507(t *testing.T) {
+	remote := httptest.NewServer(volumeserver.New(&volumeserver.FuncBackend{
+		WriteToVolumeFn: func(uint32, []byte) (volumeserver.WriteResult, error) {
+			return volumeserver.WriteResult{}, brisedb.ErrStorageQuota
+		},
+	}, nil).Handler())
+	defer remote.Close()
+	db, err := brisedb.NewBriseDB(t.TempDir(), brisedb.DBOptions{
+		VolumeServers: []string{remote.URL}, ReplicationFactor: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/v1/blobs/key", strings.NewReader("value"))
+	blobserver.New(db, nil).Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusInsufficientStorage {
+		t.Fatalf("remote quota status = %d, body = %s", w.Code, w.Body)
+	}
+	if _, ok := db.NewSession().GetBlobMeta("key"); ok {
+		t.Fatal("write rejected by the remote quota was published")
+	}
+}
+
 func TestBlob_RemoteUploadLimitReturns413(t *testing.T) {
 	remote := httptest.NewServer(volumeserver.NewWithOptions(
 		&volumeserver.FuncBackend{}, nil, volumeserver.Options{MaxUploadBytes: 3},

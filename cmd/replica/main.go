@@ -29,6 +29,7 @@ func main() {
 	primaryCA := flag.String("primary-ca", "", "PEM trust roots for primary TLS (implies --primary-tls)")
 	maxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	maxCommandBytes := flag.Int("tcp-max-command-bytes", 0, "maximum TCP command bytes (0 uses the default)")
+	maxStorageBytes := flag.Uint64("max-storage-bytes", 0, "maximum total volume file storage in bytes (0 = unlimited)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -52,6 +53,7 @@ func main() {
 		os.Exit(1)
 	}
 	opts := replicaOptions{
+		maxStorageBytes: *maxStorageBytes,
 		maxCommandBytes: *maxCommandBytes,
 		maxConnections:  *maxConnections,
 		listenerTLS:     listenerTLS,
@@ -67,6 +69,7 @@ func main() {
 }
 
 type replicaOptions struct {
+	maxStorageBytes uint64
 	maxCommandBytes int
 	maxConnections  int
 	listenerTLS     *tls.Config
@@ -75,7 +78,7 @@ type replicaOptions struct {
 }
 
 func runReplica(ctx context.Context, primary, addr, dataDir string, opts replicaOptions, logger *slog.Logger) error {
-	db, err := brisedb.NewBriseDB(dataDir)
+	db, err := brisedb.NewBriseDB(dataDir, brisedb.DBOptions{MaxStorageBytes: opts.maxStorageBytes})
 	if err != nil {
 		return fmt.Errorf("open replica database: %w", err)
 	}

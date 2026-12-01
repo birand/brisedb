@@ -13,6 +13,7 @@ package blobserver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -161,11 +162,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
 	if r.ContentLength >= 0 {
 		// Content-Length known: stream directly to the volume without buffering.
 		if err := sess.SetBlobStream(key, r.Body, r.ContentLength, ttl); err != nil {
-			if httpbody.RejectOversize(w, err) {
-				return
-			}
-			s.log.Error("putBlob stream failed", "key", key, "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.reportWriteError(w, key, err)
 			return
 		}
 		blobSize = r.ContentLength
@@ -180,11 +177,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
 			return
 		}
 		if err := sess.SetBlob(key, data, ttl); err != nil {
-			if httpbody.RejectOversize(w, err) {
-				return
-			}
-			s.log.Error("putBlob failed", "key", key, "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.reportWriteError(w, key, err)
 			return
 		}
 		blobSize = int64(len(data))
@@ -202,6 +195,18 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, key string) {
 		"size":       blobSize,
 		"expires_at": expiresAt,
 	})
+}
+
+func (s *Server) reportWriteError(w http.ResponseWriter, key string, err error) {
+	if httpbody.RejectOversize(w, err) {
+		return
+	}
+	if errors.Is(err, brisedb.ErrStorageQuota) {
+		http.Error(w, brisedb.ErrStorageQuota.Error(), http.StatusInsufficientStorage)
+		return
+	}
+	s.log.Error("putBlob failed", "key", key, "error", err)
+	http.Error(w, err.Error(), http.StatusInternalServerError)
 }
 
 // getBlob handles GET and HEAD /v1/blobs/{key}

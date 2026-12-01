@@ -17,6 +17,7 @@ import (
 	"strconv"
 
 	"github.com/birand/brisedb/internal/httpbody"
+	"github.com/birand/brisedb/internal/storagequota"
 )
 
 // Backend is the minimal interface a VolumeServer needs from its storage layer.
@@ -157,15 +158,13 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err = s.backend.WriteToVolume(volID, data)
 		if err != nil {
-			s.log.Error("write-to-volume failed", "vol", volID, "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.reportWriteError(w, err)
 			return
 		}
 	} else {
 		result, err = s.backend.Write(data)
 		if err != nil {
-			s.log.Error("write failed", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.reportWriteError(w, err)
 			return
 		}
 	}
@@ -179,6 +178,15 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
+}
+
+func (s *Server) reportWriteError(w http.ResponseWriter, err error) {
+	if errors.Is(err, storagequota.ErrExceeded) {
+		http.Error(w, storagequota.ErrExceeded.Error(), http.StatusInsufficientStorage)
+		return
+	}
+	s.log.Error("volume write failed", "error", err)
+	http.Error(w, err.Error(), http.StatusInternalServerError)
 }
 
 // handleRead retrieves a blob by its address.

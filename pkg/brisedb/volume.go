@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/birand/brisedb/internal/storagequota"
 )
 
 // DefaultMaxVolumeSize is 2 GiB — a new volume file is created in the same
@@ -18,6 +20,11 @@ import (
 const DefaultMaxVolumeSize uint64 = 2 * 1024 * 1024 * 1024
 
 const maxStreamPayloadSize = math.MaxInt64 - 8 // leave room for the record header
+
+// ErrStorageQuota is returned when an append would exceed a volume storage quota.
+var ErrStorageQuota = storagequota.ErrExceeded
+
+var errVolumeRollback = errors.New("volume append rollback failed")
 
 // NeedleAddr locates a value blob within a volume file.
 type NeedleAddr struct {
@@ -106,13 +113,20 @@ func (v *volume) writeStream(r io.Reader, size int64) (NeedleAddr, error) {
 	if _, err := v.f.Write(hdr[:]); err != nil {
 		return NeedleAddr{}, v.rollbackAppend(fmt.Errorf("volume %d: write header: %w", v.id, err))
 	}
-	// Read one extra byte to reject oversized streams without consuming the rest.
-	n, err := io.Copy(v.f, io.LimitReader(r, size+1))
+	n, err := io.Copy(v.f, io.LimitReader(r, size))
 	if err != nil {
 		return NeedleAddr{}, v.rollbackAppend(fmt.Errorf("volume %d: stream data: %w", v.id, err))
 	}
 	if n != size {
 		return NeedleAddr{}, v.rollbackAppend(fmt.Errorf("volume %d: expected %d bytes, read %d", v.id, size, n))
+	}
+	// Probe for extra bytes without writing beyond the reserved space.
+	extra, err := io.Copy(io.Discard, io.LimitReader(r, 1))
+	if err != nil {
+		return NeedleAddr{}, v.rollbackAppend(fmt.Errorf("volume %d: check stream length: %w", v.id, err))
+	}
+	if extra != 0 {
+		return NeedleAddr{}, v.rollbackAppend(fmt.Errorf("volume %d: stream exceeds declared size %d", v.id, size))
 	}
 	v.end += 8 + uint64(size)
 	return NeedleAddr{VolumeID: v.id, Offset: offset, Size: uint64(size)}, nil
@@ -123,7 +137,7 @@ func (v *volume) writeStream(r io.Reader, size int64) (NeedleAddr, error) {
 func (v *volume) rollbackAppend(writeErr error) error {
 	if err := v.f.Truncate(int64(v.end)); err != nil {
 		v.appendErr = fmt.Errorf("volume %d: rollback append at %d: %w", v.id, v.end, err)
-		return errors.Join(writeErr, v.appendErr)
+		return errors.Join(writeErr, v.appendErr, errVolumeRollback)
 	}
 	return writeErr
 }
@@ -233,6 +247,7 @@ type VolumeManager struct {
 	driveIdx      int                // next drive index for round-robin
 	nextID        uint32
 	maxVolumeSize uint64
+	quota         *storagequota.Quota
 }
 
 // NewVolumeManager opens (or creates) volumes in each drive directory.
@@ -244,6 +259,12 @@ func NewVolumeManager(drives []string, maxVolumeSize uint64) (*VolumeManager, er
 
 // newVolumeManager is the internal constructor.
 func newVolumeManager(drives []string, maxVolumeSize uint64) (*VolumeManager, error) {
+	return NewVolumeManagerWithQuota(drives, maxVolumeSize, 0)
+}
+
+// NewVolumeManagerWithQuota caps physical volume bytes across drives.
+// A zero maxStorageBytes disables the quota.
+func NewVolumeManagerWithQuota(drives []string, maxVolumeSize, maxStorageBytes uint64) (*VolumeManager, error) {
 	if maxVolumeSize == 0 {
 		maxVolumeSize = DefaultMaxVolumeSize
 	}
@@ -253,6 +274,7 @@ func newVolumeManager(drives []string, maxVolumeSize uint64) (*VolumeManager, er
 		volumes:       make(map[uint32]*volume),
 		driveCurrent:  make([]*volume, len(drives)),
 		maxVolumeSize: maxVolumeSize,
+		quota:         storagequota.New(maxStorageBytes),
 	}
 
 	// Scan each drive for existing volume files and open them.
@@ -287,6 +309,7 @@ func newVolumeManager(drives []string, maxVolumeSize uint64) (*VolumeManager, er
 				return nil, fmt.Errorf("open volume %s: %w", path, err)
 			}
 			vm.volumes[id] = v
+			vm.quota.AddExisting(v.end)
 			if id >= vm.nextID {
 				vm.nextID = id + 1
 			}
@@ -320,6 +343,7 @@ func (vm *VolumeManager) createVolume(driveIdx int, dir string) (*volume, error)
 		return nil, fmt.Errorf("create volume %s: %w", path, err)
 	}
 	vm.volumes[id] = v
+	vm.quota.AddExisting(v.end)
 	vm.driveCurrent[driveIdx] = v
 	return v, nil
 }
@@ -341,6 +365,7 @@ func (vm *VolumeManager) EnsureVolume(id uint32) error {
 				return err
 			}
 			vm.volumes[id] = v
+			vm.quota.AddExisting(v.end)
 			if id >= vm.nextID {
 				vm.nextID = id + 1
 			}
@@ -354,7 +379,12 @@ func (vm *VolumeManager) EnsureVolume(id uint32) error {
 // The volume is opened (or created in the first drive) if not already loaded.
 // This is used by VolumePool to write to a group-assigned volume ID so that
 // all replica members maintain identical byte sequences and offsets.
-func (vm *VolumeManager) WriteToVolume(id uint32, data []byte) (NeedleAddr, error) {
+func (vm *VolumeManager) WriteToVolume(id uint32, data []byte) (_ NeedleAddr, err error) {
+	reserved := 8 + uint64(len(data))
+	if err := vm.quota.Reserve(reserved); err != nil {
+		return NeedleAddr{}, err
+	}
+	defer vm.releaseFailedAppend(reserved, &err)
 	vm.mu.Lock()
 	v, ok := vm.volumes[id]
 	if !ok {
@@ -367,10 +397,15 @@ func (vm *VolumeManager) WriteToVolume(id uint32, data []byte) (NeedleAddr, erro
 			return NeedleAddr{}, fmt.Errorf("WriteToVolume create %d: %w", id, err)
 		}
 		vm.volumes[id] = newV
+		vm.quota.AddExisting(newV.end)
 		if id >= vm.nextID {
 			vm.nextID = id + 1
 		}
 		v = newV
+		if err := vm.quota.Check(0); err != nil {
+			vm.mu.Unlock()
+			return NeedleAddr{}, err
+		}
 	}
 	vm.mu.Unlock()
 	return v.write(data)
@@ -378,7 +413,12 @@ func (vm *VolumeManager) WriteToVolume(id uint32, data []byte) (NeedleAddr, erro
 
 // Write appends data to the next available drive's active volume,
 // rotating to a new volume file if the current one is full.
-func (vm *VolumeManager) Write(data []byte) (NeedleAddr, error) {
+func (vm *VolumeManager) Write(data []byte) (_ NeedleAddr, err error) {
+	reserved := 8 + uint64(len(data))
+	if err := vm.quota.Reserve(reserved); err != nil {
+		return NeedleAddr{}, err
+	}
+	defer vm.releaseFailedAppend(reserved, &err)
 	vm.mu.Lock()
 
 	// Round-robin drive selection
@@ -395,6 +435,10 @@ func (vm *VolumeManager) Write(data []byte) (NeedleAddr, error) {
 			return NeedleAddr{}, err
 		}
 		v = newV
+		if err := vm.quota.Check(0); err != nil {
+			vm.mu.Unlock()
+			return NeedleAddr{}, err
+		}
 	}
 
 	vm.mu.Unlock()
@@ -404,7 +448,15 @@ func (vm *VolumeManager) Write(data []byte) (NeedleAddr, error) {
 // WriteStream streams size bytes from r into the next available drive volume.
 // The caller must supply the exact Content-Length so the header can be written
 // before the payload arrives. For unknown sizes, buffer first and use Write.
-func (vm *VolumeManager) WriteStream(r io.Reader, size int64) (NeedleAddr, error) {
+func (vm *VolumeManager) WriteStream(r io.Reader, size int64) (_ NeedleAddr, err error) {
+	if size < 0 || size > maxStreamPayloadSize {
+		return NeedleAddr{}, fmt.Errorf("invalid stream size %d", size)
+	}
+	reserved := 8 + uint64(size)
+	if err := vm.quota.Reserve(reserved); err != nil {
+		return NeedleAddr{}, err
+	}
+	defer vm.releaseFailedAppend(reserved, &err)
 	vm.mu.Lock()
 
 	di := vm.driveIdx % len(vm.drives)
@@ -419,10 +471,20 @@ func (vm *VolumeManager) WriteStream(r io.Reader, size int64) (NeedleAddr, error
 			return NeedleAddr{}, err
 		}
 		v = newV
+		if err := vm.quota.Check(0); err != nil {
+			vm.mu.Unlock()
+			return NeedleAddr{}, err
+		}
 	}
 
 	vm.mu.Unlock()
 	return v.writeStream(r, size)
+}
+
+func (vm *VolumeManager) releaseFailedAppend(reserved uint64, err *error) {
+	if *err != nil && !errors.Is(*err, errVolumeRollback) {
+		vm.quota.Release(reserved)
+	}
 }
 
 // Read retrieves a blob by its needle address.

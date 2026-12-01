@@ -24,6 +24,7 @@ func main() {
 	addr := flag.String("addr", ":8081", "HTTP listen address")
 	dataFlag := flag.String("data", "vol-data", "comma-separated list of drive directories")
 	maxSize := flag.Uint64("max-size", 0, "max volume file size in bytes (0 = 2 GiB)")
+	maxStorageBytes := flag.Uint64("max-storage-bytes", 0, "maximum total volume file storage in bytes (0 = unlimited)")
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP upload limit in bytes (0 = unlimited)")
 	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
 	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
@@ -54,7 +55,7 @@ func main() {
 		drives[i] = strings.TrimSpace(d)
 	}
 
-	vm, err := brisedb.NewVolumeManager(drives, *maxSize)
+	vm, err := brisedb.NewVolumeManagerWithQuota(drives, *maxSize, *maxStorageBytes)
 	if err != nil {
 		log.Error("failed to open volume manager", "error", err)
 		os.Exit(1)

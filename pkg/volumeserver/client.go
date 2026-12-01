@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/birand/brisedb/internal/httpbody"
+	"github.com/birand/brisedb/internal/storagequota"
 )
 
 // Client talks to a remote volume server over HTTP.
@@ -99,6 +100,9 @@ func (c *Client) writeToVolume(id uint32, data []byte, durable bool) (WriteResul
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return WriteResult{}, httpbody.ErrUploadTooLarge
 	}
+	if resp.StatusCode == http.StatusInsufficientStorage {
+		return WriteResult{}, storagequota.ErrExceeded
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return WriteResult{}, fmt.Errorf("volume client write-to-volume: server returned %d: %s", resp.StatusCode, body)
@@ -122,6 +126,9 @@ func (c *Client) Write(data []byte) (WriteResult, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return WriteResult{}, httpbody.ErrUploadTooLarge
+	}
+	if resp.StatusCode == http.StatusInsufficientStorage {
+		return WriteResult{}, storagequota.ErrExceeded
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)

@@ -104,6 +104,9 @@ type DBOptions struct {
 	// MaxVolumeSize is the maximum size in bytes of a single volume file
 	// before a new one is created. 0 means DefaultMaxVolumeSize (2 GiB).
 	MaxVolumeSize uint64
+	// MaxStorageBytes caps physical volume bytes across the local drives.
+	// Zero leaves volume storage unlimited.
+	MaxStorageBytes uint64
 
 	// VolumeServers is an optional list of remote HTTP volume server base URLs
 	// (e.g. "http://10.0.0.2:8081"). When set, blob writes are distributed
@@ -160,7 +163,7 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	}
 
 	drives := append([]string{filepath.Join(dataDir, "volumes")}, opt.ExtraDrives...)
-	localVM, err := newVolumeManager(drives, opt.MaxVolumeSize)
+	localVM, err := NewVolumeManagerWithQuota(drives, opt.MaxVolumeSize, opt.MaxStorageBytes)
 	if err != nil {
 		walFile.Close()
 		return nil, fmt.Errorf("open volumes: %w", err)

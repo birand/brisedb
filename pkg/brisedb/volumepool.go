@@ -2,6 +2,7 @@ package brisedb
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -107,6 +108,9 @@ func newVolumePool(local *VolumeManager, remotes []*volumeserver.Client, dataDir
 // Returns a NeedleAddr whose Offset is the primary member's offset (identical
 // on all members due to group-based writes).
 func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
+	if err := p.local.quota.Check(8 + uint64(len(data))); err != nil {
+		return NeedleAddr{}, err
+	}
 	if p.hasRemoteReplicas() {
 		p.replicatedWriteMu.Lock()
 		defer p.replicatedWriteMu.Unlock()
@@ -121,7 +125,7 @@ func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
 	// Write to primary first to get the canonical offset.
 	primaryAddr, err := p.writeToMember(group.Members[0], group.ID, data)
 	if err != nil {
-		if len(group.Members) > 1 {
+		if len(group.Members) > 1 && !errors.Is(err, ErrStorageQuota) {
 			p.sealGroup(group)
 		}
 		return NeedleAddr{}, fmt.Errorf("volume group %d primary write: %w", group.ID, err)
@@ -165,6 +169,9 @@ func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
 func (p *VolumePool) WriteStream(r io.Reader, size int64) (NeedleAddr, error) {
 	if size < 0 || size > maxStreamPayloadSize {
 		return NeedleAddr{}, fmt.Errorf("invalid stream size %d", size)
+	}
+	if err := p.local.quota.Check(8 + uint64(size)); err != nil {
+		return NeedleAddr{}, err
 	}
 	if !p.hasRemoteReplicas() {
 		p.mu.Lock()
