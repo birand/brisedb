@@ -109,6 +109,8 @@ SCAN cursor COUNT n       → +nextCursor n
 
 Literal `KEYS` queries use the index directly. Wildcard queries other than `*` return an error if they exceed the matching work limit.
 
+TCP commands default to a 256 KiB limit, excluding the line ending. Set `--tcp-max-command-bytes` on the primary or replica to tune it. An oversized command is rejected and its connection is closed.
+
 ### Transactions
 
 ```

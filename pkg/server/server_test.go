@@ -16,6 +16,63 @@ import (
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
+func TestTCPCommandSizeLimit(t *testing.T) {
+	const limit = 16
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := &Server{db: db, readTimeout: 5 * time.Second, maxCommandBytes: limit}
+	primary, conn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleConn(primary)
+	}()
+	defer func() {
+		conn.Close()
+		<-done
+	}()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	for _, tc := range []struct{ command, reply string }{
+		{"SET key 12345678\r\n", "+OK\n"},
+		{"GET key\n", "+12345678\n"},
+		{"SET key 123456789\n", "-ERROR: command exceeds 16 bytes\n"},
+	} {
+		if _, err := io.WriteString(conn, tc.command); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := reader.ReadString('\n'); err != nil || got != tc.reply {
+			t.Fatalf("command %q: reply = %q, error = %v, want %q", tc.command, got, err, tc.reply)
+		}
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("connection after oversize command: %v, want EOF", err)
+	}
+	if got, ok := db.NewSession().Get("key"); !ok || got != "12345678" {
+		t.Fatalf("stored value = %q, present = %t", got, ok)
+	}
+}
+
+func TestDefaultCommandScannerAcceptsLargeValue(t *testing.T) {
+	line := "SET key " + strings.Repeat("v", bufio.MaxScanTokenSize)
+	scanner := newCommandScanner(strings.NewReader(line+"\n"), defaultMaxCommandBytes)
+	if !scanner.Scan() || scanner.Text() != line || scanner.Err() != nil {
+		t.Fatalf("scanner rejected a command within the default limit: %v", scanner.Err())
+	}
+}
+
+func TestCommandScannerRequiresLineEnding(t *testing.T) {
+	scanner := newCommandScanner(strings.NewReader("SET key value"), 32)
+	if scanner.Scan() || scanner.Err() != nil {
+		t.Fatalf("unterminated command was not discarded: %v", scanner.Err())
+	}
+}
+
 type firstWriteGate struct {
 	net.Conn
 	once sync.Once

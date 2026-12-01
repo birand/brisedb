@@ -2,11 +2,14 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -17,13 +20,19 @@ import (
 	"github.com/birand/brisedb/pkg/brisedb"
 )
 
-const defaultMaxReplicaConnections = 8
+const (
+	defaultMaxReplicaConnections = 8
+	defaultMaxCommandBytes       = 256 << 10
+)
+
+var errCommandTooLong = errors.New("command line exceeds size limit")
 
 // Server accepts TCP connections and handles brisedb commands per connection.
 type Server struct {
 	readTimeout      time.Duration
 	writeTimeout     time.Duration
 	maxConnections   int
+	maxCommandBytes  int
 	tokens           access.Tokens
 	replicationToken string
 	db               *brisedb.BriseDB
@@ -56,6 +65,7 @@ type Options struct {
 	ReadTimeout      time.Duration // zero uses the two-minute default
 	WriteTimeout     time.Duration // zero uses the 30-second default
 	MaxConnections   int           // zero uses the 1024-connection default
+	MaxCommandBytes  int           // zero uses the 256 KiB default, excluding the line ending
 
 	MaxReplicaConnections int // zero uses the eight-connection default
 }
@@ -64,6 +74,9 @@ type Options struct {
 func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, error) {
 	if opts.ReadTimeout < 0 || opts.WriteTimeout < 0 || opts.MaxConnections < 0 || opts.MaxReplicaConnections < 0 {
 		return nil, fmt.Errorf("TCP deadlines and connection limits must be non-negative")
+	}
+	if opts.MaxCommandBytes < 0 || opts.MaxCommandBytes > math.MaxInt-2 {
+		return nil, fmt.Errorf("TCP command size limit must be between 0 and %d bytes", math.MaxInt-2)
 	}
 	if opts.ReadTimeout == 0 {
 		opts.ReadTimeout = 2 * time.Minute
@@ -84,7 +97,7 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 	return &Server{
 		db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens,
 		readTimeout: opts.ReadTimeout, writeTimeout: opts.WriteTimeout, maxConnections: opts.MaxConnections,
-		maxReplicaConnections: opts.MaxReplicaConnections,
+		maxReplicaConnections: opts.MaxReplicaConnections, maxCommandBytes: opts.MaxCommandBytes,
 	}, nil
 }
 
@@ -159,6 +172,27 @@ func (s *Server) writeLine(conn net.Conn, w *bufio.Writer, mu *sync.Mutex, line 
 	return w.Flush()
 }
 
+func newCommandScanner(r io.Reader, limit int) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	// Allow room for CRLF and detect oversize input before Scanner fills
+	// its buffer and emits its own token-size error.
+	scanner.Buffer(nil, limit+2)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if atEOF && bytes.IndexByte(data, '\n') < 0 {
+			if len(data) > limit {
+				return 0, nil, errCommandTooLong
+			}
+			return len(data), nil, nil
+		}
+		advance, line, err := bufio.ScanLines(data, atEOF)
+		if len(line) > limit || (line == nil && len(data) > limit+1) {
+			return 0, nil, errCommandTooLong
+		}
+		return advance, line, err
+	})
+	return scanner
+}
+
 func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 	if tlsConn, ok := conn.(*tls.Conn); ok {
@@ -181,7 +215,11 @@ func (s *Server) handleConn(conn net.Conn) {
 	// subChannels tracks which channels this connection is subscribed to.
 	subChannels := make(map[string]bool)
 
-	scanner := bufio.NewScanner(conn)
+	commandLimit := s.maxCommandBytes
+	if commandLimit == 0 {
+		commandLimit = defaultMaxCommandBytes
+	}
+	scanner := newCommandScanner(conn, commandLimit)
 	w := bufio.NewWriter(conn)
 	var wmu sync.Mutex
 
@@ -215,6 +253,9 @@ func (s *Server) handleConn(conn net.Conn) {
 			deadline = time.Now().Add(s.readTimeout)
 		}
 		if err := conn.SetReadDeadline(deadline); err != nil || !scanner.Scan() {
+			if errors.Is(scanner.Err(), errCommandTooLong) {
+				respond(fmt.Sprintf("-ERROR: command exceeds %d bytes", commandLimit))
+			}
 			return
 		}
 		line := strings.TrimSpace(scanner.Text())
