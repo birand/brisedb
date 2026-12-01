@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"unicode"
 )
 
 // ReplicaConn connects to a primary brisedb server and streams WAL entries.
@@ -24,6 +26,18 @@ func DialReplica(primaryAddr string, applyFn func([]byte) error) (*ReplicaConn, 
 // DialReplicaContext allows cancellation while connecting and applying the snapshot.
 // The caller owns the returned connection and controls the live stream separately.
 func DialReplicaContext(ctx context.Context, primaryAddr string, applyFn func([]byte) error) (*ReplicaConn, error) {
+	return DialReplicaWithToken(ctx, primaryAddr, "", applyFn)
+}
+
+// DialReplicaWithToken authenticates the replication handshake when a token is set.
+func DialReplicaWithToken(ctx context.Context, primaryAddr, token string, applyFn func([]byte) error) (*ReplicaConn, error) {
+	command := "REPLICATE\n"
+	if token != "" {
+		if strings.IndexFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return nil, fmt.Errorf("replica: token must not contain spaces or control characters")
+		}
+		command = "REPLICATE " + token + "\n"
+	}
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp", primaryAddr)
 	if err != nil {
@@ -32,7 +46,7 @@ func DialReplicaContext(ctx context.Context, primaryAddr string, applyFn func([]
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 
-	if _, err := fmt.Fprintf(conn, "REPLICATE\n"); err != nil {
+	if _, err := io.WriteString(conn, command); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("replica: send REPLICATE: %w", err)
 	}

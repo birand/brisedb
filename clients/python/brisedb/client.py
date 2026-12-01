@@ -371,22 +371,30 @@ class ReplicaConn:
         port: int = 6380,
         *,
         on_entry=None,
+        token: str = "",
     ):
         import json as _json
 
+        if any(char.isspace() or not char.isprintable() for char in token):
+            raise ValueError("replica token must not contain spaces or control characters")
         self._json = _json
         self._sock = socket.create_connection((host, port))
         self._file = self._sock.makefile("r", encoding="utf-8")
         self._queue: queue.Queue[WALEntry | None] = queue.Queue(maxsize=4096)
         self._ready = threading.Event()
+        self._snapshot_complete = False
 
-        self._sock.sendall(b"REPLICATE\n")
+        command = f"REPLICATE {token}\n" if token else "REPLICATE\n"
+        self._sock.sendall(command.encode("utf-8"))
 
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
         # Block until the snapshot has been fully applied
         self._ready.wait()
+        if not self._snapshot_complete:
+            self.close()
+            raise BriseDBError("replication ended before the snapshot was ready")
 
         if on_entry is not None:
             threading.Thread(
@@ -447,6 +455,7 @@ class ReplicaConn:
                     continue
                 payload = line[1:]
                 if payload == "READY":
+                    self._snapshot_complete = True
                     self._ready.set()
                     continue
                 entry = self._parse(payload)

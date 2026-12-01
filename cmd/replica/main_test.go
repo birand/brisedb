@@ -46,7 +46,7 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 	dir := t.TempDir()
 	done := make(chan error, 1)
 	go func() {
-		done <- runReplica(ctx, primary.Addr().String(), "127.0.0.1:0", dir, logger)
+		done <- runReplica(ctx, primary.Addr().String(), "127.0.0.1:0", dir, "replica-test-token", logger)
 	}()
 	defer func() {
 		cancel()
@@ -71,7 +71,7 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 			t.Fatal(err)
 		}
 		line, err := bufio.NewReader(conn).ReadString('\n')
-		if err != nil || line != "REPLICATE\n" {
+		if err != nil || line != "REPLICATE replica-test-token\n" {
 			t.Fatalf("handshake = %q, error = %v", line, err)
 		}
 		return conn

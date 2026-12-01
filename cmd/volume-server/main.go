@@ -87,7 +87,10 @@ func main() {
 		},
 	}
 
-	srv := volumeserver.NewWithOptions(backend, log, volumeserver.Options{MaxUploadBytes: *maxUpload})
+	srv := volumeserver.NewWithOptions(backend, log, volumeserver.Options{
+		MaxUploadBytes: *maxUpload,
+		Token:          os.Getenv("BRISEDB_VOLUME_TOKEN"),
+	})
 	if err := srv.ListenAndServe(*addr); err != nil {
 		log.Error("volume server error", "error", err)
 		os.Exit(1)

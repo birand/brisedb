@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"net"
@@ -15,22 +16,28 @@ import (
 
 // Server accepts TCP connections and handles brisedb commands per connection.
 type Server struct {
-	db       *brisedb.BriseDB
-	listener net.Listener
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	closing  bool
-	conns    map[net.Conn]struct{}
-	ReadOnly bool // when true, write commands are rejected (replica mode)
+	replicationToken string
+	db               *brisedb.BriseDB
+	listener         net.Listener
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	closing          bool
+	conns            map[net.Conn]struct{}
+	ReadOnly         bool // when true, write commands are rejected (replica mode)
 }
 
 // New creates a Server bound to addr.
 func New(db *brisedb.BriseDB, addr string) (*Server, error) {
+	return NewWithReplicationToken(db, addr, "")
+}
+
+// NewWithReplicationToken optionally requires a token for REPLICATE.
+func NewWithReplicationToken(db *brisedb.BriseDB, addr, token string) (*Server, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
-	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{})}, nil
+	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: token}, nil
 }
 
 // Start accepts connections until Shutdown is called.
@@ -153,6 +160,11 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		switch cmd {
 		case "REPLICATE":
+			if s.replicationToken != "" && (len(args) != 1 ||
+				subtle.ConstantTimeCompare([]byte(args[0]), []byte(s.replicationToken)) != 1) {
+				respond("-ERROR: replication authentication required")
+				return
+			}
 			// Hand off to dedicated handler; does not return until conn closes.
 			s.handleReplicate(conn, w, &wmu)
 			return

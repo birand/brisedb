@@ -7,6 +7,7 @@
 package volumeserver
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,7 +70,8 @@ type Server struct {
 
 // Options configures the HTTP volume server.
 type Options struct {
-	MaxUploadBytes int64 // zero disables the limit
+	MaxUploadBytes int64  // zero disables the limit
+	Token          string // optional bearer token required for all volume endpoints
 }
 
 // New creates a Server backed by the given Backend.
@@ -84,9 +86,23 @@ func NewWithOptions(backend Backend, log *slog.Logger, opts Options) *Server {
 	}
 	s := &Server{backend: backend, log: log, maxUploadBytes: opts.MaxUploadBytes}
 	s.mux = http.NewServeMux()
-	s.mux.HandleFunc("/write", s.handleWrite)
-	s.mux.HandleFunc("/read", s.handleRead)
-	s.mux.HandleFunc("/status", s.handleStatus)
+	requireToken := func(next http.HandlerFunc) http.HandlerFunc {
+		if opts.Token == "" {
+			return next
+		}
+		return func(w http.ResponseWriter, r *http.Request) {
+			headers := r.Header.Values("Authorization")
+			if len(headers) != 1 || subtle.ConstantTimeCompare([]byte(headers[0]), []byte("Bearer "+opts.Token)) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, "volume authentication required", http.StatusUnauthorized)
+				return
+			}
+			next(w, r)
+		}
+	}
+	s.mux.HandleFunc("/write", requireToken(s.handleWrite))
+	s.mux.HandleFunc("/read", requireToken(s.handleRead))
+	s.mux.HandleFunc("/status", requireToken(s.handleStatus))
 	return s
 }
 

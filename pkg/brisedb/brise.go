@@ -108,6 +108,8 @@ type DBOptions struct {
 	// (e.g. "http://10.0.0.2:8081"). When set, blob writes are distributed
 	// across local drives and remote servers in round-robin order.
 	VolumeServers []string
+	// VolumeToken authenticates requests to the configured volume servers.
+	VolumeToken string
 
 	// ReplicationFactor controls how many copies of each blob are stored
 	// across the available backends. 1 = no replication (default).
@@ -164,7 +166,7 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	// Build remote volume server clients.
 	remotes := make([]*volumeserver.Client, 0, len(opt.VolumeServers))
 	for _, url := range opt.VolumeServers {
-		remotes = append(remotes, volumeserver.NewClient(url))
+		remotes = append(remotes, volumeserver.NewClientWithToken(url, opt.VolumeToken))
 	}
 
 	volumes, err := newVolumePool(localVM, remotes, dataDir, opt.ReplicationFactor, opt.CacheSize)

@@ -228,6 +228,10 @@ The replica streams changes from the primary and serves read-only queries on its
 
 Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
 
+Set the same `BRISEDB_REPLICATION_TOKEN` on the primary server and its read replicas to require authentication for `REPLICATE`. Go stream consumers can use `DialReplicaWithToken` and Python consumers can pass `token=` to `ReplicaConn`.
+
+Set `BRISEDB_VOLUME_TOKEN` on the primary and each volume server to require bearer authentication for volume reads, writes, and status. Use separate high-entropy values for the two tokens. Empty values preserve unauthenticated operation. Tokens are sent over the configured transport, so use a trusted private network or TLS termination for these links.
+
 ---
 
 ## Configuration reference

@@ -17,6 +17,7 @@ import (
 type Client struct {
 	baseURL string
 	http    *http.Client
+	token   string
 }
 
 // NewClient creates a Client for the volume server at baseURL (e.g. "http://host:8080").
@@ -24,6 +25,11 @@ type Client struct {
 // with other clients or the process-wide http.DefaultTransport.
 // Pool sizing is tuned for concurrent blob writes (replication fan-out).
 func NewClient(baseURL string) *Client {
+	return NewClientWithToken(baseURL, "")
+}
+
+// NewClientWithToken sends a bearer token to the configured volume server.
+func NewClientWithToken(baseURL, token string) *Client {
 	t := &http.Transport{
 		// Allow up to 64 idle keep-alive connections to this one server so
 		// concurrent replicated writes don't queue behind each other.
@@ -35,10 +41,29 @@ func NewClient(baseURL string) *Client {
 		ResponseHeaderTimeout: 30 * time.Second,
 		DisableCompression:    true, // blobs are already binary; compression wastes CPU
 	}
-	return &Client{
+	client := &Client{
 		baseURL: baseURL,
 		http:    &http.Client{Timeout: 30 * time.Second, Transport: t},
+		token:   token,
 	}
+	if token != "" {
+		client.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return client
+}
+
+func (c *Client) do(ctx context.Context, method, url string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	return c.http.Do(req)
 }
 
 // WriteToVolume sends data to a specific volume on the remote server.
@@ -57,7 +82,7 @@ func (c *Client) writeToVolume(id uint32, data []byte, durable bool) (WriteResul
 	if durable {
 		url += "&sync=1"
 	}
-	resp, err := c.http.Post(url, "application/octet-stream", bytes.NewReader(data))
+	resp, err := c.do(context.Background(), http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("volume client write-to-volume: %w", err)
 	}
@@ -81,7 +106,7 @@ func (c *Client) writeToVolume(id uint32, data []byte, durable bool) (WriteResul
 
 // Write sends data to the remote volume server and returns the blob address.
 func (c *Client) Write(data []byte) (WriteResult, error) {
-	resp, err := c.http.Post(c.baseURL+"/write", "application/octet-stream", bytes.NewReader(data))
+	resp, err := c.do(context.Background(), http.MethodPost, c.baseURL+"/write", bytes.NewReader(data))
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("volume client write: %w", err)
 	}
@@ -120,11 +145,7 @@ func (c *Client) Read(volID uint32, offset, size uint64) ([]byte, error) {
 // OpenRead opens a remote blob body without buffering it in memory.
 func (c *Client) OpenRead(ctx context.Context, volID uint32, offset, size uint64) (io.ReadCloser, error) {
 	url := fmt.Sprintf("%s/read?vol=%d&off=%d&sz=%d", c.baseURL, volID, offset, size)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.http.Do(req)
+	resp, err := c.do(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("volume client read: %w", err)
 	}
@@ -150,7 +171,7 @@ func (c *Client) ReadRange(volID uint32, offset, size, start, length uint64) ([]
 		return []byte{}, nil
 	}
 	url := fmt.Sprintf("%s/read?vol=%d&off=%d&sz=%d&start=%d&length=%d", c.baseURL, volID, offset, size, start, length)
-	resp, err := c.http.Get(url)
+	resp, err := c.do(context.Background(), http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("volume client read range: %w", err)
 	}
@@ -187,7 +208,7 @@ func (c *Client) ReadRange(volID uint32, offset, size, start, length uint64) ([]
 
 // Stats returns volume info from the remote server.
 func (c *Client) Stats() ([]VolumeStat, error) {
-	resp, err := c.http.Get(c.baseURL + "/status")
+	resp, err := c.do(context.Background(), http.MethodGet, c.baseURL+"/status", nil)
 	if err != nil {
 		return nil, fmt.Errorf("volume client status: %w", err)
 	}

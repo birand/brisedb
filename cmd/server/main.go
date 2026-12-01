@@ -65,6 +65,7 @@ func main() {
 	db, err := brisedb.NewBriseDB(cfg.DataDir, brisedb.DBOptions{
 		ExtraDrives:       cfg.Drives,
 		VolumeServers:     cfg.VolumeServers,
+		VolumeToken:       os.Getenv("BRISEDB_VOLUME_TOKEN"),
 		MaxVolumeSize:     cfg.MaxVolumeSize,
 		ReplicationFactor: cfg.ReplicationFactor,
 		CacheSize:         cfg.CacheSize,
@@ -88,7 +89,7 @@ func main() {
 		logger.Info("blob server listening", "addr", cfg.HTTPAddr)
 	}
 
-	srv, err := server.New(db, cfg.Addr)
+	srv, err := server.NewWithReplicationToken(db, cfg.Addr, os.Getenv("BRISEDB_REPLICATION_TOKEN"))
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)
 		os.Exit(1)

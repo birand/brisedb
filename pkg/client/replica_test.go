@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,41 @@ import (
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
 )
+
+func TestReplicationRequiresConfiguredToken(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.NewSession().Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.NewWithReplicationToken(db, "127.0.0.1:0", "replica-test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	for _, token := range []string{"", "wrong", "replica-test-token"} {
+		entries := 0
+		conn, err := client.DialReplicaWithToken(context.Background(), srv.Addr(), token, func([]byte) error {
+			entries++
+			return nil
+		})
+		if token == "replica-test-token" {
+			if err != nil || entries != 1 {
+				t.Fatalf("authorized replication received %d entries, error = %v", entries, err)
+			}
+			conn.Close()
+		} else if err == nil || entries != 0 {
+			if conn != nil {
+				conn.Close()
+			}
+			t.Fatalf("unauthorized replication received %d entries, error = %v", entries, err)
+		}
+	}
+}
 
 func TestReplication_BinaryBlobSnapshotAndLiveHTTPUpload(t *testing.T) {
 	primaryAddr, primary := startPrimary(t)

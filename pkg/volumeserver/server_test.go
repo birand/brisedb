@@ -11,6 +11,38 @@ import (
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
 
+func TestVolumeEndpointsRequireConfiguredToken(t *testing.T) {
+	backend := &memBackend{}
+	ts := httptest.NewServer(volumeserver.NewWithOptions(backend, nil, volumeserver.Options{Token: "volume-test-token"}).Handler())
+	defer ts.Close()
+	for path, method := range map[string]string{"/write": http.MethodPost, "/read": http.MethodGet, "/status": http.MethodGet} {
+		req, err := http.NewRequest(method, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer wrong")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: status = %d, want 401", path, resp.StatusCode)
+		}
+	}
+	client := volumeserver.NewClientWithToken(ts.URL, "volume-test-token")
+	addr, err := client.Write([]byte("kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := client.ReadRange(addr.VolumeID, addr.Offset, addr.Size, 1, 2); err != nil || string(data) != "ep" {
+		t.Fatalf("authorized range = %q, error = %v", data, err)
+	}
+	if _, err := client.Stats(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestServer_UploadLimit(t *testing.T) {
 	backend := &memBackend{}
 	handler := volumeserver.NewWithOptions(backend, nil, volumeserver.Options{MaxUploadBytes: 4}).Handler()

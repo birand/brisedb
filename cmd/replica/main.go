@@ -27,13 +27,13 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	if err := runReplica(ctx, *primary, *addr, *dataDir, logger); err != nil {
+	if err := runReplica(ctx, *primary, *addr, *dataDir, os.Getenv("BRISEDB_REPLICATION_TOKEN"), logger); err != nil {
 		logger.Error("replica stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func runReplica(ctx context.Context, primary, addr, dataDir string, logger *slog.Logger) error {
+func runReplica(ctx context.Context, primary, addr, dataDir, token string, logger *slog.Logger) error {
 	db, err := brisedb.NewBriseDB(dataDir)
 	if err != nil {
 		return fmt.Errorf("open replica database: %w", err)
@@ -42,7 +42,7 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, logger *slog
 
 	for ctx.Err() == nil {
 		logger.Info("connecting to primary", "primary", primary)
-		rc, err := syncReplica(ctx, primary, db)
+		rc, err := syncReplica(ctx, primary, token, db)
 		if err == nil {
 			srv, listenErr := server.New(db, addr)
 			if listenErr != nil {
@@ -67,7 +67,7 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, logger *slog
 	return nil
 }
 
-func syncReplica(ctx context.Context, primary string, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
+func syncReplica(ctx context.Context, primary, token string, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
 	session := db.NewSession()
 	keys, err := session.Keys("*")
 	if err != nil {
@@ -78,7 +78,7 @@ func syncReplica(ctx context.Context, primary string, db *brisedb.BriseDB) (*cli
 		missing[key] = struct{}{}
 	}
 
-	rc, err := client.DialReplicaContext(ctx, primary, func(entry []byte) error {
+	rc, err := client.DialReplicaWithToken(ctx, primary, token, func(entry []byte) error {
 		var metadata struct {
 			Type string
 			Key  string
