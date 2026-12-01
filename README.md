@@ -96,6 +96,7 @@ Connect with `nc`, `redis-cli -3`, or the Go client (`pkg/client`).
 SET key value             → +OK
 SET key value EX 60       → +OK   (TTL 60 seconds)
 GET key                   → +value | +nil
+GETB base64-key           → +VALUE <base64-value> | +MISSING
 DELETE key                → +OK
 TTL key                   → +<seconds> | +-1 (no TTL) | +-2 (not found)
 PERSIST key               → +1 | +0
@@ -110,6 +111,8 @@ SCAN cursor COUNT n       → +nextCursor n
 Literal `KEYS` queries use the index directly. Wildcard queries other than `*` return an error if they exceed the matching work limit.
 
 TCP commands default to a 256 KiB limit, excluding the line ending. Set `--tcp-max-command-bytes` on the primary or replica to tune it. An oversized command is rejected and its connection is closed.
+
+Use `GETB` for binary values or to distinguish a stored `nil` from an absent key. It uses standard base64 for the key and value, and is available as Go `GetBytes` and Python `get_bytes`. Legacy text responses reject values containing line breaks or invalid UTF-8. Text `KEYS` and `SCAN` reject a result containing such keys before sending a list header. The HTTP API can still list these keys.
 
 ### Transactions
 

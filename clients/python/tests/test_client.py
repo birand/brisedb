@@ -38,6 +38,17 @@ def test_get_missing_returns_none(client):
     assert client.get("ghost") is None
 
 
+def test_get_bytes_values_and_missing(client):
+    client.set("text", "hello")
+    client.set("literal-nil", "nil")
+
+    assert client.get_bytes("text") == b"hello"
+    # The text API reserves the string "nil" as its missing-value sentinel;
+    # the bytes API must preserve it as an ordinary stored value.
+    assert client.get_bytes("literal-nil") == b"nil"
+    assert client.get_bytes("ghost") is None
+
+
 def test_delete(client):
     client.set("x", "1")
     client.delete("x")

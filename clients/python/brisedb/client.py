@@ -101,6 +101,21 @@ class Client:
         val = self._cmd("GET", key)
         return None if val == "nil" else val
 
+    def get_bytes(self, key: str) -> bytes | None:
+        """Return the value as bytes, or None for a missing or expired key."""
+        if not key:
+            raise ValueError("GETB requires a non-empty key")
+        encoded_key = base64.b64encode(key.encode("utf-8")).decode("ascii")
+        reply = self._cmd("GETB", encoded_key)
+        if reply == "MISSING":
+            return None
+        if not reply.startswith("VALUE "):
+            raise BriseDBError("unexpected GETB response")
+        try:
+            return base64.b64decode(reply[6:], validate=True)
+        except ValueError as exc:
+            raise BriseDBError("invalid GETB value encoding") from exc
+
     def delete(self, key: str) -> None:
         """Delete *key* from the store."""
         self._cmd("DELETE", key)

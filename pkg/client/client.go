@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"strconv"
@@ -85,6 +86,27 @@ func (c *Client) Get(key string) (string, bool, error) {
 		return "", false, nil
 	}
 	return val, true, nil
+}
+
+// GetBytes returns a binary value and distinguishes a missing key from any
+// stored value, including an empty blob or the literal text "nil".
+func (c *Client) GetBytes(key string) ([]byte, bool, error) {
+	if key == "" {
+		return nil, false, fmt.Errorf("brisedb: GETB requires a non-empty key")
+	}
+	reply, err := c.do("GETB", base64.StdEncoding.EncodeToString([]byte(key)))
+	if err != nil || reply == "MISSING" {
+		return nil, false, err
+	}
+	value, ok := strings.CutPrefix(reply, "VALUE ")
+	if !ok {
+		return nil, false, fmt.Errorf("brisedb: unexpected GETB response")
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(value)
+	if err != nil {
+		return nil, false, fmt.Errorf("brisedb: decode GETB value: %w", err)
+	}
+	return decoded, true, nil
 }
 
 // Delete removes key from the store.

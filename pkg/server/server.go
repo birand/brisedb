@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/brisedb"
@@ -160,6 +162,9 @@ func (s *Server) Addr() string {
 func (s *Server) writeLine(conn net.Conn, w *bufio.Writer, mu *sync.Mutex, line string) error {
 	mu.Lock()
 	defer mu.Unlock()
+	if !safeTextLine(line) {
+		line = "-ERROR: response cannot be represented as a text line"
+	}
 	if s.writeTimeout > 0 {
 		if err := conn.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
 			return err
@@ -170,6 +175,19 @@ func (s *Server) writeLine(conn net.Conn, w *bufio.Writer, mu *sync.Mutex, line 
 		return err
 	}
 	return w.Flush()
+}
+
+func safeTextLine(value string) bool {
+	return utf8.ValidString(value) && !strings.ContainsAny(value, "\r\n")
+}
+
+func safeTextLines(values []string) bool {
+	for _, value := range values {
+		if !safeTextLine(value) {
+			return false
+		}
+	}
+	return true
 }
 
 func newCommandScanner(r io.Reader, limit int) *bufio.Scanner {
@@ -293,7 +311,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		// Replica mode: only allow reads, REPLICATE is only for primary→replica handshake.
 		if s.ReadOnly {
 			switch cmd {
-			case "GET", "COUNT", "TTL", "KEYS", "SCAN", "STOP", "VOLINFO":
+			case "GET", "GETB", "COUNT", "TTL", "KEYS", "SCAN", "STOP", "VOLINFO":
 				// allowed
 			default:
 				respond("-ERROR: server is read-only")
@@ -350,6 +368,21 @@ func (s *Server) handleConn(conn net.Conn) {
 			} else {
 				respond("+nil")
 			}
+		case "GETB":
+			if len(args) != 1 {
+				respond("-ERROR: GETB requires one base64 key")
+				continue
+			}
+			key, err := base64.StdEncoding.Strict().DecodeString(args[0])
+			if err != nil || len(key) == 0 || len(key) > brisedb.MaxKeyBytes {
+				respond("-ERROR: invalid GETB key")
+				continue
+			}
+			if value, ok := session.Get(string(key)); ok {
+				respond("+VALUE " + base64.StdEncoding.EncodeToString([]byte(value)))
+			} else {
+				respond("+MISSING")
+			}
 		case "DELETE":
 			if len(args) < 1 {
 				respond("-ERROR: DELETE requires key")
@@ -395,6 +428,10 @@ func (s *Server) handleConn(conn net.Conn) {
 				respond("-" + err.Error())
 				continue
 			}
+			if !safeTextLines(keys) {
+				respond("-ERROR: keys cannot be represented as text lines")
+				continue
+			}
 			respond(fmt.Sprintf("+%d", len(keys)))
 			for _, k := range keys {
 				respond("+" + k)
@@ -423,6 +460,10 @@ func (s *Server) handleConn(conn net.Conn) {
 				}
 			}
 			next, keys := session.Scan(cursor, count)
+			if !safeTextLines(keys) {
+				respond("-ERROR: keys cannot be represented as text lines")
+				continue
+			}
 			respond(fmt.Sprintf("+%d %d", next, len(keys)))
 			for _, k := range keys {
 				respond("+" + k)
@@ -487,9 +528,17 @@ func (s *Server) handleConn(conn net.Conn) {
 		case "VOLINFO":
 			// VOLINFO — returns one line per volume: +<id> <drive> <size_bytes>
 			stats := s.db.VolumeStats()
-			respond(fmt.Sprintf("+%d", len(stats)))
+			lines := make([]string, 0, len(stats))
 			for _, vi := range stats {
-				respond(fmt.Sprintf("+%d %s %d", vi.VolumeID, vi.Drive, vi.Size))
+				lines = append(lines, fmt.Sprintf("+%d %s %d", vi.VolumeID, vi.Drive, vi.Size))
+			}
+			if !safeTextLines(lines) {
+				respond("-ERROR: volume information cannot be represented as text lines")
+				continue
+			}
+			respond(fmt.Sprintf("+%d", len(lines)))
+			for _, line := range lines {
+				respond(line)
 			}
 		case "STOP":
 			respond("+OK")
@@ -502,7 +551,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 func commandRole(cmd string) access.Role {
 	switch cmd {
-	case "GET", "COUNT", "TTL", "KEYS", "SCAN", "SUBSCRIBE", "UNSUBSCRIBE":
+	case "GET", "GETB", "COUNT", "TTL", "KEYS", "SCAN", "SUBSCRIBE", "UNSUBSCRIBE":
 		return access.Read
 	case "SET", "DELETE", "PERSIST", "PUBLISH", "BEGIN", "COMMIT", "ROLLBACK", "END":
 		return access.Write

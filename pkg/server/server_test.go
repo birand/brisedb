@@ -389,6 +389,37 @@ func client(t *testing.T, addr string) (send func(string) string, close func()) 
 	return sendFn, func() { conn.Close() }
 }
 
+func TestTextKeyListsRejectUnrepresentableKeysBeforeHeader(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	session := db.NewSession()
+	if err := session.Set("normal", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Set("two\nlines", "value"); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(db, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	send, closeConn := client(t, srv.Addr())
+	defer closeConn()
+	for _, command := range []string{"KEYS *", "SCAN 0"} {
+		if got := send(command); got != "-ERROR: keys cannot be represented as text lines" {
+			t.Fatalf("%s response = %q", command, got)
+		}
+	}
+	if got := send("GET normal"); got != "+value" {
+		t.Fatalf("connection out of sync, got %q", got)
+	}
+}
+
 func TestServerSetGet(t *testing.T) {
 	addr, cleanup := startTestServer(t)
 	defer cleanup()

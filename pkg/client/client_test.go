@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
@@ -13,6 +14,11 @@ import (
 // startServer starts a server on a random port.
 // Shutdown is registered via t.Cleanup so it runs after test defers.
 func startServer(t *testing.T) string {
+	addr, _ := startServerWithDB(t)
+	return addr
+}
+
+func startServerWithDB(t *testing.T) (string, *brisedb.BriseDB) {
 	t.Helper()
 	db, err := brisedb.NewBriseDB(t.TempDir())
 	if err != nil {
@@ -27,7 +33,7 @@ func startServer(t *testing.T) string {
 		srv.Shutdown()
 		db.Close()
 	})
-	return srv.Addr()
+	return srv.Addr(), db
 }
 
 // dial opens a client connection. Caller must defer c.Close() so it runs
@@ -69,6 +75,52 @@ func TestClientGetMissing(t *testing.T) {
 	}
 	if ok {
 		t.Error("expected not found, got found")
+	}
+}
+
+func TestClientGetBytes(t *testing.T) {
+	addr, db := startServerWithDB(t)
+	c := dial(t, addr)
+	defer c.Close()
+
+	values := map[string][]byte{
+		"binary":     {0, 1, '\r', '\n', 0xff},
+		"nil":        []byte("nil"),
+		"empty":      {},
+		"two\nparts": []byte("key with a line break"),
+	}
+	for key, value := range values {
+		if err := db.NewSession().SetBlob(key, value, 0); err != nil {
+			t.Fatalf("SetBlob(%q): %v", key, err)
+		}
+		got, ok, err := c.GetBytes(key)
+		if err != nil || !ok || !bytes.Equal(got, value) {
+			t.Errorf("GetBytes(%q) = (%v, %v, %v), want (%v, true, nil)", key, got, ok, err, value)
+		}
+	}
+	if got, ok, err := c.GetBytes("missing"); err != nil || ok || got != nil {
+		t.Errorf("GetBytes(missing) = (%v, %v, %v), want (nil, false, nil)", got, ok, err)
+	}
+}
+
+func TestClientGetRejectsLineBreaksAndKeepsConnectionUsable(t *testing.T) {
+	addr, db := startServerWithDB(t)
+	c := dial(t, addr)
+	defer c.Close()
+
+	for key, value := range map[string][]byte{"cr": []byte("one\rtwo"), "lf": []byte("one\ntwo")} {
+		if err := db.NewSession().SetBlob(key, value, 0); err != nil {
+			t.Fatalf("SetBlob(%q): %v", key, err)
+		}
+		if _, _, err := c.Get(key); err == nil {
+			t.Errorf("Get(%q) succeeded for a value containing a line break", key)
+		}
+		if err := c.Set("usable", "yes"); err != nil {
+			t.Fatalf("Set after Get(%q): %v", key, err)
+		}
+		if got, ok, err := c.Get("usable"); err != nil || !ok || got != "yes" {
+			t.Fatalf("Get after rejecting %q = (%q, %v, %v)", key, got, ok, err)
+		}
 	}
 }
 
