@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/birand/brisedb/internal/dblock"
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
 
@@ -76,6 +77,7 @@ type walMsg struct {
 // BriseDB encapsulates shared database state. Thread-safe.
 // Transaction state lives in Session — one per connection.
 type BriseDB struct {
+	dataLock     *dblock.Lock
 	mu           keyedMutex                      // sharded per-key RWMutex (64 shards)
 	hindex       *hashIndex                      // persistent on-disk hash index (key → NeedleAddr)
 	expiry       [numShards]map[string]time.Time // TTL cache; shard i protected by mu.shards[i]
@@ -94,6 +96,9 @@ type BriseDB struct {
 }
 
 type walError struct{ err error }
+
+// ErrDatabaseLocked indicates another open database owns the data directory.
+var ErrDatabaseLocked = dblock.ErrLocked
 
 // DBOptions configures optional behaviour of NewBriseDB.
 type DBOptions struct {
@@ -139,6 +144,16 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	if err := makeDurableDir(dataDir); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
+	lock, err := dblock.Acquire(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			lock.Close()
+		}
+	}()
 
 	var opt DBOptions
 	if len(opts) > 0 {
@@ -184,6 +199,7 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	volumes.syncWrites = opt.Fsync == FsyncAlways
 
 	db := &BriseDB{
+		dataLock:     lock,
 		pubsub:       newPubSub(),
 		replication:  newReplicationManager(),
 		volumes:      volumes,
@@ -211,6 +227,7 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	go db.evictionLoop()
 	go db.walFlusher()
 
+	opened = true
 	return db, nil
 }
 
@@ -243,10 +260,10 @@ func (db *BriseDB) Close() error {
 	if walErr := db.walErr.Load(); walErr != nil {
 		err = errors.Join(err, walErr.err)
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		err = writeCheckpointState(filepath.Dir(db.walPath), "clean")
 	}
-	return writeCheckpointState(filepath.Dir(db.walPath), "clean")
+	return errors.Join(err, db.dataLock.Close())
 }
 
 // rebuildExpiry scans the hash index and repopulates db.expiry for all

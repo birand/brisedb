@@ -342,8 +342,11 @@ for entry := range r.Entries() {
 
 BriseDB creates new storage directories with mode `0700` and new database files with mode `0600`, subject to the process umask. Opening a database does not change the permissions of existing directories or volume files.
 
+Each database directory is owned by one BriseDB process at a time. The operating system releases the lock on close or process exit. Leave `database.lock` in place, and use distinct extra-drive directories for distinct databases.
+
 ```
 brisedb-data/
+├── database.lock       # process ownership lock
 ├── index.hash          # persistent hash index (key → NeedleAddr)
 ├── wal.log             # write-ahead log (needle addresses, no values)
 ├── wal.checkpoint      # clean or interrupted shutdown state
