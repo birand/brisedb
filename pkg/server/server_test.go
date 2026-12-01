@@ -49,6 +49,69 @@ func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	}
 }
 
+func TestTCPConnectionLimit(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := NewWithOptions(db, "127.0.0.1:0", Options{MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+
+	first, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	first.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintln(first, "GET missing"); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := bufio.NewReader(first).ReadString('\n'); err != nil || reply != "+nil\n" {
+		t.Fatalf("active connection reply = %q, error = %v", reply, err)
+	}
+	second, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	second.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := bufio.NewReader(second).ReadByte(); err == nil {
+		t.Fatal("connection above the limit stayed open")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("connection above the limit was not closed")
+	}
+}
+
+func TestTCPIdleReadDeadline(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := NewWithOptions(db, "127.0.0.1:0", Options{ReadTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := bufio.NewReader(conn).ReadByte(); err == nil {
+		t.Fatal("idle connection stayed open")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("server did not close the idle connection")
+	}
+}
+
 // startTestServer spins up a server on a random port and returns a cleanup func.
 func startTestServer(t *testing.T) (addr string, cleanup func()) {
 	t.Helper()

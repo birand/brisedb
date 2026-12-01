@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
@@ -18,6 +19,9 @@ import (
 
 // Server accepts TCP connections and handles brisedb commands per connection.
 type Server struct {
+	readTimeout      time.Duration
+	writeTimeout     time.Duration
+	maxConnections   int
 	tokens           access.Tokens
 	replicationToken string
 	db               *brisedb.BriseDB
@@ -44,10 +48,25 @@ type Options struct {
 	TLSConfig        *tls.Config
 	ReplicationToken string
 	ClientTokens     access.Tokens
+	ReadTimeout      time.Duration // zero uses the two-minute default
+	WriteTimeout     time.Duration // zero uses the 30-second default
+	MaxConnections   int           // zero uses the 1024-connection default
 }
 
 // NewWithOptions creates a TCP server with optional TLS and replication auth.
 func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, error) {
+	if opts.ReadTimeout < 0 || opts.WriteTimeout < 0 || opts.MaxConnections < 0 {
+		return nil, fmt.Errorf("TCP deadlines and connection limit must be non-negative")
+	}
+	if opts.ReadTimeout == 0 {
+		opts.ReadTimeout = 2 * time.Minute
+	}
+	if opts.WriteTimeout == 0 {
+		opts.WriteTimeout = 30 * time.Second
+	}
+	if opts.MaxConnections == 0 {
+		opts.MaxConnections = 1024
+	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
@@ -55,7 +74,10 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 	if opts.TLSConfig != nil {
 		l = tls.NewListener(l, opts.TLSConfig.Clone())
 	}
-	return &Server{db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens}, nil
+	return &Server{
+		db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens,
+		readTimeout: opts.ReadTimeout, writeTimeout: opts.WriteTimeout, maxConnections: opts.MaxConnections,
+	}, nil
 }
 
 // Start accepts connections until Shutdown is called.
@@ -73,7 +95,7 @@ func (s *Server) Start() error {
 			return err
 		}
 		s.mu.Lock()
-		if s.closing {
+		if s.closing || len(s.conns) >= s.maxConnections {
 			s.mu.Unlock()
 			conn.Close()
 			continue
@@ -114,8 +136,31 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
+func (s *Server) writeLine(conn net.Conn, w *bufio.Writer, mu *sync.Mutex, line string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if s.writeTimeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			return err
+		}
+		defer conn.SetWriteDeadline(time.Time{})
+	}
+	if _, err := fmt.Fprintf(w, "%s\n", line); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
 func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := tlsConn.HandshakeContext(ctx)
+		cancel()
+		if err != nil {
+			return
+		}
+	}
 
 	session := s.db.NewSession()
 	ps := s.db.PubSub()
@@ -133,10 +178,9 @@ func (s *Server) handleConn(conn net.Conn) {
 	var wmu sync.Mutex
 
 	respond := func(msg string) {
-		wmu.Lock()
-		fmt.Fprintf(w, "%s\n", msg)
-		w.Flush()
-		wmu.Unlock()
+		if err := s.writeLine(conn, w, &wmu, msg); err != nil {
+			conn.Close()
+		}
 	}
 
 	// Forwarder: pushes received pub/sub messages to the client.
@@ -157,7 +201,14 @@ func (s *Server) handleConn(conn net.Conn) {
 	}()
 
 	role := access.None
-	for scanner.Scan() {
+	for {
+		deadline := time.Time{}
+		if len(subChannels) == 0 {
+			deadline = time.Now().Add(s.readTimeout)
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil || !scanner.Scan() {
+			return
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
@@ -213,6 +264,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 			// Hand off to dedicated handler; does not return until conn closes.
+			conn.SetReadDeadline(time.Time{})
 			s.handleReplicate(conn, w, &wmu)
 			return
 		case "SET":
@@ -435,14 +487,7 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 		}
 	}()
 
-	respond := func(msg string) error {
-		wmu.Lock()
-		defer wmu.Unlock()
-		if _, err := fmt.Fprintf(w, "%s\n", msg); err != nil {
-			return err
-		}
-		return w.Flush()
-	}
+	respond := func(msg string) error { return s.writeLine(conn, w, wmu, msg) }
 
 	// Send snapshot
 	for _, entry := range snapshot {

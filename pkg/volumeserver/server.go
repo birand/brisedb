@@ -112,7 +112,7 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // ListenAndServe starts the HTTP server on addr (blocks).
 func (s *Server) ListenAndServe(addr string) error {
 	s.log.Info("volume server listening", "addr", addr)
-	return http.ListenAndServe(addr, s.mux)
+	return httpbody.NewServer(addr, s.mux).ListenAndServe()
 }
 
 // handleWrite receives raw bytes and appends them to a volume.

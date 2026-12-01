@@ -11,10 +11,10 @@ import (
 	"flag"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"strings"
 
+	"github.com/birand/brisedb/internal/httpbody"
 	"github.com/birand/brisedb/internal/tlsconfig"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/volumeserver"
@@ -25,9 +25,15 @@ func main() {
 	dataFlag := flag.String("data", "vol-data", "comma-separated list of drive directories")
 	maxSize := flag.Uint64("max-size", 0, "max volume file size in bytes (0 = 2 GiB)")
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP upload limit in bytes (0 = unlimited)")
+	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
+	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 {
+		log.Error("HTTP timeouts must be positive")
+		os.Exit(1)
+	}
 	tlsConfig, err := tlsconfig.ServerFromEnv()
 	if err != nil {
 		log.Error("invalid TLS configuration", "error", err)
@@ -98,11 +104,14 @@ func main() {
 		MaxUploadBytes: *maxUpload,
 		Token:          os.Getenv("BRISEDB_VOLUME_TOKEN"),
 	})
+	httpServer := httpbody.NewServer(*addr, srv.Handler())
+	httpServer.ReadTimeout = *httpReadTimeout
+	httpServer.WriteTimeout = *httpWriteTimeout
+	log.Info("volume server listening", "addr", *addr, "tls", tlsConfig != nil)
 	if tlsConfig == nil {
-		err = srv.ListenAndServe(*addr)
+		err = httpServer.ListenAndServe()
 	} else {
-		httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), TLSConfig: tlsConfig}
-		log.Info("volume server listening with TLS", "addr", *addr)
+		httpServer.TLSConfig = tlsConfig
 		err = httpServer.ListenAndServeTLS("", "")
 	}
 	if err != nil {

@@ -103,7 +103,7 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // ListenAndServe starts the HTTP server on addr.
 func (s *Server) ListenAndServe(addr string) error {
 	s.log.Info("blob server listening", "addr", addr)
-	return http.ListenAndServe(addr, s.mux)
+	return httpbody.NewServer(addr, s.mux).ListenAndServe()
 }
 
 // ------------------------------------------------------------------ //

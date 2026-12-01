@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/birand/brisedb/internal/httpbody"
 	"github.com/birand/brisedb/internal/tlsconfig"
 	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/blobserver"
@@ -25,10 +26,17 @@ func main() {
 	dataDir := flag.String("data", "", "database directory (overrides config)")
 	httpAddr := flag.String("http", "", "HTTP blob API address (e.g. :6381); empty = disabled")
 	maxUpload := flag.Int64("max-upload-bytes", 0, "HTTP blob upload limit in bytes (0 = unlimited; overrides config)")
+	httpReadTimeout := flag.Duration("http-read-timeout", httpbody.DefaultReadTimeout, "maximum time to receive an HTTP request")
+	httpWriteTimeout := flag.Duration("http-write-timeout", httpbody.DefaultWriteTimeout, "maximum time to send an HTTP response")
+	tcpMaxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	fsync := flag.String("fsync", "everysec", "durability mode: everysec, always, or no")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if *httpReadTimeout <= 0 || *httpWriteTimeout <= 0 || *tcpMaxConnections < 0 {
+		logger.Error("HTTP timeouts must be positive and the TCP connection limit must be non-negative")
+		os.Exit(1)
+	}
 	clientTokens, err := access.FromEnv()
 	if err != nil {
 		logger.Error("invalid client token configuration", "error", err)
@@ -100,7 +108,10 @@ func main() {
 		blob := blobserver.NewWithOptions(db, logger, blobserver.Options{
 			MaxUploadBytes: cfg.MaxUploadBytes, ClientTokens: clientTokens,
 		})
-		blobHTTP = &http.Server{Addr: cfg.HTTPAddr, Handler: blob.Handler(), TLSConfig: tlsConfig.Clone()}
+		blobHTTP = httpbody.NewServer(cfg.HTTPAddr, blob.Handler())
+		blobHTTP.ReadTimeout = *httpReadTimeout
+		blobHTTP.WriteTimeout = *httpWriteTimeout
+		blobHTTP.TLSConfig = tlsConfig.Clone()
 		go func() {
 			var err error
 			if tlsConfig == nil {
@@ -117,7 +128,8 @@ func main() {
 
 	srv, err := server.NewWithOptions(db, cfg.Addr, server.Options{
 		TLSConfig: tlsConfig, ReplicationToken: os.Getenv("BRISEDB_REPLICATION_TOKEN"),
-		ClientTokens: clientTokens,
+		ClientTokens:   clientTokens,
+		MaxConnections: *tcpMaxConnections,
 	})
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)

@@ -27,9 +27,14 @@ func main() {
 	dataDir := flag.String("data", "replica-data", "replica database directory")
 	primaryTLS := flag.Bool("primary-tls", false, "connect to the primary over TLS")
 	primaryCA := flag.String("primary-ca", "", "PEM trust roots for primary TLS (implies --primary-tls)")
+	maxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if *maxConnections < 0 {
+		logger.Error("TCP connection limit must be non-negative")
+		os.Exit(1)
+	}
 	clientTokens, err := access.FromEnv()
 	if err != nil {
 		logger.Error("invalid client token configuration", "error", err)
@@ -46,9 +51,10 @@ func main() {
 		os.Exit(1)
 	}
 	opts := replicaOptions{
-		listenerTLS:  listenerTLS,
-		clientTokens: clientTokens,
-		primary:      client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
+		maxConnections: *maxConnections,
+		listenerTLS:    listenerTLS,
+		clientTokens:   clientTokens,
+		primary:        client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -59,9 +65,10 @@ func main() {
 }
 
 type replicaOptions struct {
-	listenerTLS  *tls.Config
-	clientTokens access.Tokens
-	primary      client.ReplicaOptions
+	maxConnections int
+	listenerTLS    *tls.Config
+	clientTokens   access.Tokens
+	primary        client.ReplicaOptions
 }
 
 func runReplica(ctx context.Context, primary, addr, dataDir string, opts replicaOptions, logger *slog.Logger) error {
@@ -77,6 +84,7 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, opts replica
 		if err == nil {
 			srv, listenErr := server.NewWithOptions(db, addr, server.Options{
 				TLSConfig: opts.listenerTLS, ClientTokens: opts.clientTokens,
+				MaxConnections: opts.maxConnections,
 			})
 			if listenErr != nil {
 				rc.Close()

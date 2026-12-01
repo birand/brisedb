@@ -1,19 +1,69 @@
 package blobserver_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/birand/brisedb/internal/httpbody"
 	"github.com/birand/brisedb/pkg/access"
 	"github.com/birand/brisedb/pkg/blobserver"
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/volumeserver"
 )
+
+func TestTimedOutUploadPreservesBlob(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.NewSession().SetBlob("key", []byte("original"), 0); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httpbody.NewServer(listener.Addr().String(), blobserver.New(db, nil).Handler())
+	srv.ReadTimeout = 200 * time.Millisecond
+	go srv.Serve(listener)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprint(conn, "PUT /v1/blobs/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\na"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("incomplete upload returned HTTP %d", resp.StatusCode)
+	}
+	if got, ok := db.NewSession().Get("key"); !ok || got != "original" {
+		t.Fatalf("timed-out upload changed value to %q, present = %t", got, ok)
+	}
+	if err := db.NewSession().SetBlobStream("next", strings.NewReader("valid"), 5, 0); err != nil {
+		t.Fatalf("write after timed-out upload: %v", err)
+	}
+	if got, ok := db.NewSession().Get("next"); !ok || got != "valid" {
+		t.Fatalf("next write = %q, present = %t", got, ok)
+	}
+}
 
 func TestBlobClientRoles(t *testing.T) {
 	db, err := brisedb.NewBriseDB(t.TempDir())
