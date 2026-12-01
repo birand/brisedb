@@ -498,11 +498,11 @@ func (p *VolumePool) saveRegistryLocked() error {
 }
 
 func (p *VolumePool) writeRegistrySnap(snap map[uint32]*volumeGroup) error {
-	tmp := p.registryPath + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(p.registryPath), ".vol-registry-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	defer os.Remove(tmp)
 	if err := json.NewEncoder(f).Encode(snap); err != nil {
 		f.Close()

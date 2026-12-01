@@ -143,12 +143,12 @@ func NewBriseDB(dataDir string, opts ...DBOptions) (*BriseDB, error) {
 	}
 
 	walPath := filepath.Join(dataDir, "wal.log")
-	walFile, err := os.OpenFile(walPath, os.O_APPEND|os.O_RDWR, 0644)
+	walFile, err := os.OpenFile(walPath, os.O_APPEND|os.O_RDWR, 0)
 	if os.IsNotExist(err) {
 		// A checkpointed database must never rebuild from a newly created,
 		// empty WAL after its original log has gone missing.
 		if _, stateErr := os.Stat(filepath.Join(dataDir, checkpointStateFile)); os.IsNotExist(stateErr) {
-			walFile, err = os.OpenFile(walPath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
+			walFile, err = os.OpenFile(walPath, os.O_APPEND|os.O_CREATE|os.O_RDWR, privateFileMode)
 		}
 	}
 	if err != nil {

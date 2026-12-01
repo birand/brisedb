@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+const (
+	privateDirMode  = 0700
+	privateFileMode = 0600
+)
+
 const checkpointStateFile = "wal.checkpoint"
 
 func (db *BriseDB) openCheckpoint(dir string) error {
@@ -158,7 +163,7 @@ func makeDurableDir(path string) error {
 	if err := makeDurableDir(parent); err != nil {
 		return err
 	}
-	if err := os.Mkdir(path, 0755); err != nil && !os.IsExist(err) {
+	if err := os.Mkdir(path, privateDirMode); err != nil && !os.IsExist(err) {
 		return err
 	}
 	return syncDirectory(parent)

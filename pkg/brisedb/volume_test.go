@@ -44,6 +44,41 @@ func TestVolumeManager_WriteRead(t *testing.T) {
 	}
 }
 
+func TestNewDatabaseUsesPrivateStoragePermissions(t *testing.T) {
+	root := t.TempDir()
+	dir, drive := filepath.Join(root, "db"), filepath.Join(root, "extra")
+	db, err := NewBriseDB(dir, DBOptions{ExtraDrives: []string{drive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.NewSession().Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, volume := range db.VolumeStats() {
+		paths = append(paths, volume.Path)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	paths = append(paths, dir, drive, filepath.Join(dir, "volumes"),
+		filepath.Join(dir, "wal.log"), filepath.Join(dir, "index.hash"),
+		filepath.Join(dir, "vol-registry.json"), filepath.Join(dir, checkpointStateFile))
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got&0077 != 0 {
+			t.Errorf("%s has permissions %04o, want owner-only access", path, got)
+		}
+	}
+}
+
 func TestVolumeReadRejectsAddressWithWrongSize(t *testing.T) {
 	vm := newTestVM(t, 0)
 	addr, err := vm.Write([]byte("value"))

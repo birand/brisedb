@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,7 +108,7 @@ func openHashIndex(path string, bucketCount uint64) (*hashIndex, error) {
 	if bucketCount == 0 {
 		bucketCount = DefaultBucketCount
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, privateFileMode)
 	if err != nil {
 		return nil, fmt.Errorf("open hash index %s: %w", path, err)
 	}
@@ -682,7 +683,15 @@ func (hi *hashIndex) Compact(now time.Time) error {
 		newBuckets++
 	}
 
-	tmpPath := hi.path + ".tmp"
+	tmp, err := os.CreateTemp(filepath.Dir(hi.path), ".index-compact-*")
+	if err != nil {
+		return fmt.Errorf("hash index compact: create tmp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("hash index compact: close tmp: %w", err)
+	}
 	newHI, err := openHashIndex(tmpPath, newBuckets)
 	if err != nil {
 		return fmt.Errorf("hash index compact: open tmp: %w", err)
@@ -701,7 +710,6 @@ func (hi *hashIndex) Compact(now time.Time) error {
 	})
 	if iterErr != nil || setErr != nil {
 		newHI.Close()
-		os.Remove(tmpPath)
 		if setErr != nil {
 			return fmt.Errorf("hash index compact: write: %w", setErr)
 		}
@@ -711,14 +719,12 @@ func (hi *hashIndex) Compact(now time.Time) error {
 	// Flush and sync before the rename.
 	if err := newHI.f.Sync(); err != nil {
 		newHI.Close()
-		os.Remove(tmpPath)
 		return err
 	}
 	newHI.Close()
 
 	// Atomically replace the current index file.
 	if err := os.Rename(tmpPath, hi.path); err != nil {
-		os.Remove(tmpPath)
 		return fmt.Errorf("hash index compact: rename: %w", err)
 	}
 
@@ -732,7 +738,7 @@ func (hi *hashIndex) Compact(now time.Time) error {
 	defer hi.scanMu.Unlock()
 
 	hi.f.Close()
-	f, err := os.OpenFile(hi.path, os.O_RDWR, 0644)
+	f, err := os.OpenFile(hi.path, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("hash index compact: reopen: %w", err)
 	}

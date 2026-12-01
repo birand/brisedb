@@ -55,7 +55,7 @@ type volume struct {
 }
 
 func openVolume(id uint32, drive, path string) (*volume, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, privateFileMode)
 	if err != nil {
 		return nil, err
 	}

@@ -327,6 +327,8 @@ for entry := range r.Entries() {
 
 ## Storage layout
 
+BriseDB creates new storage directories with mode `0700` and new database files with mode `0600`, subject to the process umask. Opening a database does not change the permissions of existing directories or volume files.
+
 ```
 brisedb-data/
 ├── index.hash          # persistent hash index (key → NeedleAddr)
