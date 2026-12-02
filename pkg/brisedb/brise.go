@@ -728,9 +728,15 @@ func (db *BriseDB) BeginReplication(updates chan []byte) ([][]byte, <-chan struc
 // BeginReplicationStream captures a snapshot and registers updates at the same
 // write boundary. The caller owns the registration, even on capture failure.
 func (db *BriseDB) BeginReplicationStream(updates chan []byte) (*ReplicationSnapshot, <-chan struct{}, error) {
+	return db.BeginReplicationStreamWithByteLimit(updates, 0)
+}
+
+// BeginReplicationStreamWithByteLimit additionally bounds queued live bytes.
+// Call Replication().Release after delivering each update.
+func (db *BriseDB) BeginReplicationStreamWithByteLimit(updates chan []byte, maxBytes uint64) (*ReplicationSnapshot, <-chan struct{}, error) {
 	var stale <-chan struct{}
 	snapshot, err := db.captureSnapshot(func() {
-		stale = db.replication.Register(updates)
+		stale = db.replication.RegisterWithByteLimit(updates, maxBytes)
 	})
 	return snapshot, stale, err
 }

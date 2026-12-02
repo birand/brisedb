@@ -586,7 +586,7 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 	rm := s.db.Replication()
 
 	ch := make(chan []byte, 4096)
-	snapshot, stale, err := s.db.BeginReplicationStream(ch)
+	snapshot, stale, err := s.db.BeginReplicationStreamWithByteLimit(ch, 64<<20)
 	defer rm.Unregister(ch)
 	if err != nil {
 		return
@@ -646,6 +646,7 @@ sendSnapshot:
 			if err := respond("+" + string(entry)); err != nil {
 				return
 			}
+			rm.Release(ch, len(entry))
 		case <-stale:
 			return
 		case <-connClosed:

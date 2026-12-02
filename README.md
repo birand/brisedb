@@ -243,6 +243,8 @@ The primary allows eight concurrent replication sessions by default, including c
 
 The primary captures keys and their volume addresses at the snapshot boundary, then reads and sends one value at a time without populating the blob cache. The replica connection closes if a snapshot record cannot be read. Snapshot metadata and the largest individual record still determine the memory required for a session.
 
+Each replica can queue up to 4,096 live updates. The 64 MiB budget for encoded payloads covers both queued updates and the update being sent. One larger update is allowed when no other update is pending. Exceeding either limit disconnects the replica so it can resynchronize.
+
 Python `ReplicaConn` receives the complete snapshot before returning from its constructor. It stages those records in a temporary file and delivers them before queued live updates, including when the snapshot contains more than 4,096 records. Close the connection to release any unconsumed snapshot file.
 
 Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
