@@ -1,10 +1,91 @@
 package brisedb
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 )
+
+func TestApplyReplicationSnapshotEntryReusesMatchingPayload(t *testing.T) {
+	db, session, cleanup := setupTestDB(t)
+	defer cleanup()
+	expires := time.Now().Add(time.Hour).UnixNano()
+	entry := walEntry{Type: "SET", Key: "key", Data: []byte{0, 1, 255}, ExpiresAt: expires}
+	encode := func() []byte {
+		t.Helper()
+		data, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	measure := func() (NeedleAddr, int64, uint64, int64) {
+		t.Helper()
+		addr, expiry, ok := db.hindex.Get("key")
+		if !ok {
+			t.Fatal("key missing from index")
+		}
+		stats, err := db.StorageStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wal, err := db.walFile.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr, expiry, stats.VolumeBytes, wal.Size()
+	}
+	if err := db.ApplyReplicationSnapshotEntry(encode()); err != nil {
+		t.Fatal(err)
+	}
+	addr, _, volumeBytes, walBytes := measure()
+	if err := db.ApplyReplicationSnapshotEntry(encode()); err != nil {
+		t.Fatal(err)
+	}
+	gotAddr, gotExpiry, gotVolume, gotWAL := measure()
+	if gotAddr != addr || gotExpiry != expires || gotVolume != volumeBytes || gotWAL != walBytes {
+		t.Fatalf("matching snapshot changed storage: addr %v -> %v, expiry %d, volume %d -> %d, WAL %d -> %d", addr, gotAddr, gotExpiry, volumeBytes, gotVolume, walBytes, gotWAL)
+	}
+
+	entry.ExpiresAt = expires + int64(time.Hour)
+	if err := db.ApplyReplicationSnapshotEntry(encode()); err != nil {
+		t.Fatal(err)
+	}
+	gotAddr, gotExpiry, gotVolume, gotWAL = measure()
+	if gotAddr != addr || gotExpiry != entry.ExpiresAt || gotVolume != volumeBytes || gotWAL <= walBytes {
+		t.Fatalf("expiry update: addr %v -> %v, expiry %d, volume %d -> %d, WAL %d -> %d", addr, gotAddr, gotExpiry, volumeBytes, gotVolume, walBytes, gotWAL)
+	}
+
+	entry.Data = []byte{0, 2, 255}
+	if err := db.ApplyReplicationSnapshotEntry(encode()); err != nil {
+		t.Fatal(err)
+	}
+	gotAddr, gotExpiry, gotVolume, _ = measure()
+	if gotAddr == addr || gotExpiry != entry.ExpiresAt || gotVolume <= volumeBytes {
+		t.Fatalf("changed payload: addr %v -> %v, expiry %d, volume %d -> %d", addr, gotAddr, gotExpiry, volumeBytes, gotVolume)
+	}
+	if got, ok := session.Get("key"); !ok || got != string(entry.Data) {
+		t.Fatalf("changed value = %q, present = %t", got, ok)
+	}
+}
+
+func TestReplicationWALFailurePreservesPreviousValue(t *testing.T) {
+	db, session, cleanup := setupTestDB(t)
+	defer cleanup()
+	if err := db.ApplyReplicationEntry([]byte(`{"Type":"SET","Key":"key","Value":"kept"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.walFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ApplyReplicationEntry([]byte(`{"Type":"SET","Key":"key","Value":"next"}`)); err == nil {
+		t.Fatal("replication acknowledged a WAL write failure")
+	}
+	if got, ok := session.Get("key"); !ok || got != "kept" {
+		t.Fatalf("replica after failed WAL write = %q, present = %t", got, ok)
+	}
+}
 
 func TestReplicationConcurrentWritesPreserveKeyOrder(t *testing.T) {
 	primary, session, closePrimary := setupTestDB(t)

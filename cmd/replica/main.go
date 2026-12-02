@@ -137,7 +137,7 @@ func syncReplica(ctx context.Context, primary string, opts client.ReplicaOptions
 		if metadata.Type != "SET" {
 			return fmt.Errorf("unexpected %q in replica snapshot", metadata.Type)
 		}
-		if err := db.ApplyReplicationEntry(entry); err != nil {
+		if err := db.ApplyReplicationSnapshotEntry(entry); err != nil {
 			return err
 		}
 		delete(missing, metadata.Key)

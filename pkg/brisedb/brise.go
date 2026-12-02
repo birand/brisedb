@@ -806,25 +806,50 @@ func replicationSet(key, value string, expiresAt int64) walEntry {
 // ApplyReplicationEntry decodes a replication entry (which carries Value or Data),
 // writes the value to the local volume, updates the index, and writes the WAL.
 func (db *BriseDB) ApplyReplicationEntry(data []byte) error {
+	return db.applyReplication(data, false)
+}
+
+// ApplyReplicationSnapshotEntry applies a snapshot SET, reusing the current
+// local payload when its bytes already match the primary.
+func (db *BriseDB) ApplyReplicationSnapshotEntry(data []byte) error {
+	return db.applyReplication(data, true)
+}
+
+func (db *BriseDB) applyReplication(data []byte, snapshot bool) error {
 	var op walEntry
 	if err := json.Unmarshal(data, &op); err != nil {
 		return fmt.Errorf("replication: bad entry: %w", err)
 	}
-	if (op.Type != "SET" && op.Type != "DELETE") || len(op.Entries) != 0 {
+	if (op.Type != "SET" && (snapshot || op.Type != "DELETE")) || len(op.Entries) != 0 {
 		return fmt.Errorf("replication: invalid %q entry", op.Type)
 	}
 	if err := ValidateKey(op.Key); err != nil {
 		return err
 	}
 
+	db.mu.Lock(op.Key)
+	defer db.mu.Unlock(op.Key)
 	if op.Type == "SET" {
 		value := op.Data
 		if value == nil {
 			value = []byte(op.Value)
 		}
-		addr, err := db.volumes.Write(value)
-		if err != nil {
-			return fmt.Errorf("replication: write volume: %w", err)
+		var addr NeedleAddr
+		var expiry int64
+		var reusable bool
+		if snapshot {
+			addr, expiry, reusable = db.matchSnapshotPayload(op.Key, value)
+		}
+		if reusable {
+			if expiry == op.ExpiresAt {
+				return nil
+			}
+		} else {
+			var err error
+			addr, err = db.volumes.Write(value)
+			if err != nil {
+				return fmt.Errorf("replication: write volume: %w", err)
+			}
 		}
 		op.VolumeID = addr.VolumeID
 		op.Offset = addr.Offset
@@ -832,12 +857,29 @@ func (db *BriseDB) ApplyReplicationEntry(data []byte) error {
 		op.Checksum = addr.Checksum
 	}
 
-	db.mu.Lock(op.Key)
-	defer db.mu.Unlock(op.Key)
-	if err := db.applyEntry(op); err != nil {
-		return fmt.Errorf("replication: update index: %w", err)
+	if err := db.hindex.applyBatch([]walEntry{op}, func() error {
+		return db.enqueueWAL(op, true)
+	}); err != nil {
+		return fmt.Errorf("replication: commit entry: %w", err)
 	}
-	return db.writeWAL(op)
+	expiry := db.expiry[shardIndex(op.Key)]
+	if op.Type == "SET" && op.ExpiresAt > 0 {
+		expiry[op.Key] = time.Unix(0, op.ExpiresAt)
+	} else {
+		delete(expiry, op.Key)
+	}
+	return nil
+}
+
+// matchSnapshotPayload runs with the key shard locked. Read from the volume
+// rather than the cache so an unreadable local copy is rewritten.
+func (db *BriseDB) matchSnapshotPayload(key string, value []byte) (NeedleAddr, int64, bool) {
+	addr, expiresAt, ok := db.hindex.Get(key)
+	if !ok || addr.Size != uint64(len(value)) {
+		return NeedleAddr{}, 0, false
+	}
+	current, err := db.volumes.readData(addr, 0, addr.Size, nil)
+	return addr, expiresAt, err == nil && bytes.Equal(current, value)
 }
 
 // Replication returns the replication manager (used by the server handler).
