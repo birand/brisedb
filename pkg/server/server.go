@@ -24,6 +24,7 @@ import (
 
 const (
 	defaultMaxReplicaConnections = 8
+	defaultMaxReplicaQueueBytes  = 64 << 20
 	defaultMaxCommandBytes       = 256 << 10
 )
 
@@ -46,6 +47,7 @@ type Server struct {
 	ReadOnly         bool // when true, write commands are rejected (replica mode)
 
 	maxReplicaConnections int
+	maxReplicaQueueBytes  uint64
 	replicaConnections    int // guarded by mu
 }
 
@@ -69,7 +71,8 @@ type Options struct {
 	MaxConnections   int           // zero uses the 1024-connection default
 	MaxCommandBytes  int           // zero uses the 256 KiB default, excluding the line ending
 
-	MaxReplicaConnections int // zero uses the eight-connection default
+	MaxReplicaConnections int    // zero uses the eight-connection default
+	MaxReplicaQueueBytes  uint64 // zero uses the 64 MiB per-replica default
 }
 
 // NewWithOptions creates a TCP server with optional TLS and replication auth.
@@ -89,6 +92,9 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 	if opts.MaxConnections == 0 {
 		opts.MaxConnections = 1024
 	}
+	if opts.MaxReplicaQueueBytes == 0 {
+		opts.MaxReplicaQueueBytes = defaultMaxReplicaQueueBytes
+	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
@@ -100,6 +106,7 @@ func NewWithOptions(db *brisedb.BriseDB, addr string, opts Options) (*Server, er
 		db: db, listener: l, conns: make(map[net.Conn]struct{}), replicationToken: opts.ReplicationToken, tokens: opts.ClientTokens,
 		readTimeout: opts.ReadTimeout, writeTimeout: opts.WriteTimeout, maxConnections: opts.MaxConnections,
 		maxReplicaConnections: opts.MaxReplicaConnections, maxCommandBytes: opts.MaxCommandBytes,
+		maxReplicaQueueBytes: opts.MaxReplicaQueueBytes,
 	}, nil
 }
 
@@ -586,7 +593,7 @@ func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex
 	rm := s.db.Replication()
 
 	ch := make(chan []byte, 4096)
-	snapshot, stale, err := s.db.BeginReplicationStreamWithByteLimit(ch, 64<<20)
+	snapshot, stale, err := s.db.BeginReplicationStreamWithByteLimit(ch, s.maxReplicaQueueBytes)
 	defer rm.Unregister(ch)
 	if err != nil {
 		return

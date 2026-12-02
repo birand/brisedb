@@ -231,6 +231,51 @@ func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	}
 }
 
+func TestReplicationUsesConfiguredQueueByteLimit(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := NewWithOptions(db, "127.0.0.1:0", Options{MaxReplicaQueueBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+	primary, replica := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleConn(primary)
+	}()
+	defer func() {
+		replica.Close()
+		<-done
+	}()
+	if err := replica.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(replica, "REPLICATE"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(replica)
+	if line, err := reader.ReadString('\n'); err != nil || line != "+READY\n" {
+		t.Fatalf("replication ready = %q, error = %v", line, err)
+	}
+	session := db.NewSession()
+	// Keep the first write blocked so it remains charged against the limit.
+	for _, value := range []string{"first", "second"} {
+		if err := session.Set("key", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replication did not stop after exceeding the configured byte limit")
+	}
+}
+
 func TestReplicationConnectionLimitReleasesSlot(t *testing.T) {
 	db, err := brisedb.NewBriseDB(t.TempDir())
 	if err != nil {

@@ -33,6 +33,7 @@ func main() {
 	tcpMaxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	tcpMaxCommandBytes := flag.Int("tcp-max-command-bytes", 0, "maximum TCP command bytes (0 uses the default)")
 	tcpMaxReplicas := flag.Int("tcp-max-replicas", 0, "maximum concurrent replica connections (0 uses the default)")
+	tcpMaxReplicaQueueBytes := flag.Uint64("tcp-max-replica-queue-bytes", 0, "maximum pending live replication bytes per connection (0 uses the 64 MiB default)")
 	fsync := flag.String("fsync", "everysec", "durability mode: everysec, always, or no")
 	flag.Parse()
 
@@ -132,6 +133,7 @@ func main() {
 		MaxConnections:        *tcpMaxConnections,
 		MaxCommandBytes:       *tcpMaxCommandBytes,
 		MaxReplicaConnections: *tcpMaxReplicas,
+		MaxReplicaQueueBytes:  *tcpMaxReplicaQueueBytes,
 	})
 	if err != nil {
 		logger.Error("failed to start TCP server", "error", err)
