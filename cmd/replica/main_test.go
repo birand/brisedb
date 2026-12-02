@@ -16,17 +16,23 @@ import (
 type replicaListenerLog struct {
 	slog.Handler
 	addresses chan string
+	retries   chan time.Duration
 }
 
 func (l replicaListenerLog) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == "replica listening" {
-		record.Attrs(func(attr slog.Attr) bool {
+	record.Attrs(func(attr slog.Attr) bool {
+		switch record.Message {
+		case "replica listening":
 			if attr.Key == "addr" {
 				l.addresses <- attr.Value.String()
 			}
-			return true
-		})
-	}
+		case "replica disconnected; retrying":
+			if attr.Key == "retry_in" {
+				l.retries <- attr.Value.Duration()
+			}
+		}
+		return true
+	})
 	return l.Handler.Handle(ctx, record)
 }
 
@@ -42,24 +48,42 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	addresses := make(chan string, 2)
-	logger := slog.New(replicaListenerLog{slog.NewTextHandler(io.Discard, nil), addresses})
+	retries := make(chan time.Duration, 2)
+	logger := slog.New(replicaListenerLog{slog.NewTextHandler(io.Discard, nil), addresses, retries})
 	dir := t.TempDir()
 	done := make(chan error, 1)
 	go func() {
 		opts := replicaOptions{primary: client.ReplicaOptions{Token: "replica-test-token"}}
 		done <- runReplica(ctx, primary.Addr().String(), "127.0.0.1:0", dir, opts, logger)
 	}()
-	defer func() {
+	waitForStop := func(timeout time.Duration) {
+		t.Helper()
 		cancel()
 		select {
 		case err := <-done:
 			if err != nil {
 				t.Error(err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(timeout):
 			t.Error("replica did not stop")
 		}
+	}
+	defer func() {
+		if ctx.Err() == nil {
+			waitForStop(5 * time.Second)
+		}
 	}()
+	checkRetryDelay := func(minimum, maximum time.Duration) {
+		t.Helper()
+		select {
+		case delay := <-retries:
+			if delay < minimum || delay >= maximum {
+				t.Fatalf("retry delay = %s, want [%s, %s)", delay, minimum, maximum)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("replica did not log its retry delay")
+		}
+	}
 
 	acceptReplica := func() net.Conn {
 		t.Helper()
@@ -102,6 +126,7 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 		t.Fatalf("first snapshot = %q, present = %t, error = %v", got, ok, err)
 	}
 	first.Close()
+	checkRetryDelay(500*time.Millisecond, time.Second)
 
 	second := acceptReplica()
 	if _, _, err := oldClient.Get("removed"); err == nil {
@@ -122,4 +147,7 @@ func TestReplicaResyncsAfterPrimaryDisconnects(t *testing.T) {
 	if _, ok, err := current.Get("removed"); err != nil || ok {
 		t.Fatalf("deleted key after resync: present = %t, error = %v", ok, err)
 	}
+	second.Close()
+	checkRetryDelay(time.Second, 2*time.Second)
+	waitForStop(750 * time.Millisecond)
 }

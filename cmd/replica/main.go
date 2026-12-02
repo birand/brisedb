@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,6 +20,12 @@ import (
 	"github.com/birand/brisedb/pkg/brisedb"
 	"github.com/birand/brisedb/pkg/client"
 	"github.com/birand/brisedb/pkg/server"
+)
+
+const (
+	initialRetryDelay   = time.Second
+	maxRetryDelay       = 30 * time.Second
+	stableReplicaUptime = 30 * time.Second
 )
 
 func main() {
@@ -84,6 +91,7 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, opts replica
 	}
 	defer db.Close()
 
+	retryDelay := initialRetryDelay
 	for ctx.Err() == nil {
 		logger.Info("connecting to primary", "primary", primary)
 		rc, err := syncReplica(ctx, primary, opts.primary, db)
@@ -99,20 +107,32 @@ func runReplica(ctx context.Context, primary, addr, dataDir string, opts replica
 			}
 			srv.ReadOnly = true
 			logger.Info("replica listening", "addr", srv.Addr())
-			err = serveReplica(ctx, srv, rc, db.ApplyReplicationEntry)
+			var uptime time.Duration
+			uptime, err = serveReplica(ctx, srv, rc, db.ApplyReplicationEntry)
+			if uptime >= stableReplicaUptime {
+				retryDelay = initialRetryDelay
+			}
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		logger.Warn("replica disconnected; retrying", "error", err)
-		timer := time.NewTimer(time.Second)
+		wait := replicaRetryDelay(retryDelay)
+		logger.Warn("replica disconnected; retrying", "error", err, "retry_in", wait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
+			return nil
 		}
+		retryDelay = min(retryDelay*2, maxRetryDelay)
 	}
 	return nil
+}
+
+func replicaRetryDelay(base time.Duration) time.Duration {
+	// Stagger replicas that lose the same primary at the same time.
+	return base/2 + time.Duration(rand.Int63n(int64(base-base/2)))
 }
 
 func syncReplica(ctx context.Context, primary string, opts client.ReplicaOptions, db *brisedb.BriseDB) (*client.ReplicaConn, error) {
@@ -156,8 +176,9 @@ func syncReplica(ctx context.Context, primary string, opts client.ReplicaOptions
 	return rc, nil
 }
 
-func serveReplica(ctx context.Context, srv *server.Server, rc *client.ReplicaConn, apply func([]byte) error) error {
+func serveReplica(ctx context.Context, srv *server.Server, rc *client.ReplicaConn, apply func([]byte) error) (time.Duration, error) {
 	defer rc.Close()
+	start := time.Now()
 	streamDone := make(chan error, 1)
 	go func() {
 		streamDone <- rc.Stream(apply)
@@ -169,19 +190,21 @@ func serveReplica(ctx context.Context, srv *server.Server, rc *client.ReplicaCon
 
 	select {
 	case err := <-streamDone:
+		uptime := time.Since(start)
 		srv.Shutdown()
 		<-serverDone
-		return fmt.Errorf("replication stream ended: %w", err)
+		return uptime, fmt.Errorf("replication stream ended: %w", err)
 	case err := <-serverDone:
+		uptime := time.Since(start)
 		srv.Shutdown()
 		rc.Close()
 		<-streamDone
-		return err
+		return uptime, err
 	case <-ctx.Done():
 		shutdownErr := srv.Shutdown()
 		rc.Close()
 		<-streamDone
 		<-serverDone
-		return shutdownErr
+		return 0, shutdownErr
 	}
 }

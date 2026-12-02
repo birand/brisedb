@@ -237,6 +237,8 @@ With `replication_factor: 2`, every blob is written to 2 backends simultaneously
 
 The replica streams changes from the primary and serves read-only queries on its own TCP port. If the primary connection drops, the replica closes its client connections and retries. It reopens its listener after applying a fresh snapshot and removing keys absent from that snapshot.
 
+After a failed primary connection or a disconnect, the replica waits before trying again. The base delay starts at one second and doubles for consecutive retries, up to 30 seconds. The actual wait is randomly chosen from half the base delay up to the full delay. The base resets to one second after the replica has served continuously for at least 30 seconds. The `retry_in` log field records the chosen wait. Shutdown interrupts the wait.
+
 During resynchronization, the read replica reuses local payloads with matching bytes. A TTL-only change updates the index and WAL using the same payload address.
 
 The primary allows eight concurrent replication sessions by default, including connections that are still receiving their snapshot. Set `--tcp-max-replicas` on the primary to change that limit.
