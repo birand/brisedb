@@ -55,14 +55,18 @@ func DialReplicaWithToken(ctx context.Context, primaryAddr, token string, applyF
 	return DialReplicaWithOptions(ctx, primaryAddr, ReplicaOptions{Token: token}, applyFn)
 }
 
-// ReplicaOptions configures authentication and TLS for the primary connection.
+// ReplicaOptions configures the primary connection and snapshot reads.
 type ReplicaOptions struct {
-	Token     string
-	TLSConfig *tls.Config
+	Token               string
+	TLSConfig           *tls.Config
+	SnapshotIdleTimeout time.Duration // Maximum wait for a snapshot socket read. Zero disables it.
 }
 
 // DialReplicaWithOptions applies the snapshot over the configured transport.
 func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts ReplicaOptions, applyFn func([]byte) error) (*ReplicaConn, error) {
+	if opts.SnapshotIdleTimeout < 0 {
+		return nil, fmt.Errorf("replica: snapshot idle timeout must be non-negative")
+	}
 	token := opts.Token
 	command := "REPLICATE\n"
 	if token != "" {
@@ -83,7 +87,7 @@ func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts Replic
 		return nil, fmt.Errorf("replica: send REPLICATE: %w", err)
 	}
 
-	reader := &replicaReader{Conn: conn}
+	reader := &replicaReader{Conn: conn, idleTimeout: opts.SnapshotIdleTimeout}
 	r := bufio.NewReader(reader)
 
 	// Consume snapshot entries until +READY
@@ -108,6 +112,13 @@ func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts Replic
 		}
 	}
 
+	if reader.idleTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("replica: clear snapshot read deadline: %w", err)
+		}
+		reader.idleTimeout = 0
+	}
 	if !stop() {
 		conn.Close()
 		return nil, ctx.Err()

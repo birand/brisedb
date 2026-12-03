@@ -34,6 +34,7 @@ func main() {
 	dataDir := flag.String("data", "replica-data", "replica database directory")
 	primaryTLS := flag.Bool("primary-tls", false, "connect to the primary over TLS")
 	primaryCA := flag.String("primary-ca", "", "PEM trust roots for primary TLS (implies --primary-tls)")
+	snapshotIdleTimeout := flag.Duration("snapshot-idle-timeout", 5*time.Minute, "maximum wait for a snapshot socket read (0 disables it)")
 	maxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	maxCommandBytes := flag.Int("tcp-max-command-bytes", 0, "maximum TCP command bytes (0 uses the default)")
 	maxStorageBytes := flag.Uint64("max-storage-bytes", 0, "maximum total volume file storage in bytes (0 = unlimited)")
@@ -42,6 +43,10 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if *maxConnections < 0 || *maxCommandBytes < 0 {
 		logger.Error("TCP limits must be non-negative")
+		os.Exit(1)
+	}
+	if *snapshotIdleTimeout < 0 {
+		logger.Error("snapshot idle timeout must be non-negative")
 		os.Exit(1)
 	}
 	clientTokens, err := access.FromEnv()
@@ -65,7 +70,11 @@ func main() {
 		maxConnections:  *maxConnections,
 		listenerTLS:     listenerTLS,
 		clientTokens:    clientTokens,
-		primary:         client.ReplicaOptions{Token: os.Getenv("BRISEDB_REPLICATION_TOKEN"), TLSConfig: upstreamTLS},
+		primary: client.ReplicaOptions{
+			Token:               os.Getenv("BRISEDB_REPLICATION_TOKEN"),
+			TLSConfig:           upstreamTLS,
+			SnapshotIdleTimeout: *snapshotIdleTimeout,
+		},
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
