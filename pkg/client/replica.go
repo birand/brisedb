@@ -8,14 +8,34 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 	"unicode"
 )
+
+const replicaLiveIdleTimeout = time.Minute
 
 // ReplicaConn connects to a primary brisedb server and streams WAL entries.
 // Callers provide an ApplyFunc that is invoked for each JSON entry line.
 type ReplicaConn struct {
-	conn net.Conn
-	r    *bufio.Reader
+	conn            net.Conn
+	r               *bufio.Reader
+	reader          *replicaReader
+	liveIdleTimeout time.Duration
+}
+
+type replicaReader struct {
+	net.Conn
+	idleTimeout time.Duration
+}
+
+func (r *replicaReader) Read(p []byte) (int, error) {
+	if r.idleTimeout > 0 {
+		// Refresh on each socket read so large frames can keep making progress.
+		if err := r.SetReadDeadline(time.Now().Add(r.idleTimeout)); err != nil {
+			return 0, err
+		}
+	}
+	return r.Conn.Read(p)
 }
 
 // DialReplica connects to primaryAddr and sends the REPLICATE handshake.
@@ -63,7 +83,8 @@ func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts Replic
 		return nil, fmt.Errorf("replica: send REPLICATE: %w", err)
 	}
 
-	r := bufio.NewReader(conn)
+	reader := &replicaReader{Conn: conn}
+	r := bufio.NewReader(reader)
 
 	// Consume snapshot entries until +READY
 	for {
@@ -91,11 +112,11 @@ func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts Replic
 		conn.Close()
 		return nil, ctx.Err()
 	}
-	return &ReplicaConn{conn: conn, r: r}, nil
+	return &ReplicaConn{conn: conn, r: r, reader: reader, liveIdleTimeout: replicaLiveIdleTimeout}, nil
 }
 
 // Stream reads live WAL entries from the primary and calls applyFn for each.
-// Blocks until the connection is closed or an error occurs.
+// Blocks until the connection closes, a read times out, or another error occurs.
 func (rc *ReplicaConn) Stream(applyFn func([]byte) error) error {
 	for {
 		line, err := rc.r.ReadString('\n')
@@ -103,6 +124,11 @@ func (rc *ReplicaConn) Stream(applyFn func([]byte) error) error {
 			return err
 		}
 		line = strings.TrimRight(line, "\n")
+		if line == "!HEARTBEAT" {
+			// Older primaries may stay silent on an idle stream indefinitely.
+			rc.reader.idleTimeout = rc.liveIdleTimeout
+			continue
+		}
 		if !strings.HasPrefix(line, "+") {
 			continue
 		}

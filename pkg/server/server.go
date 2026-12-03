@@ -26,6 +26,7 @@ const (
 	defaultMaxReplicaConnections = 8
 	defaultMaxReplicaQueueBytes  = 64 << 20
 	defaultMaxCommandBytes       = 256 << 10
+	replicationHeartbeatInterval = 15 * time.Second
 )
 
 var errCommandTooLong = errors.New("command line exceeds size limit")
@@ -339,7 +340,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			// Hand off to dedicated handler; does not return until conn closes.
 			conn.SetReadDeadline(time.Time{})
-			s.handleReplicate(conn, w, &wmu)
+			s.handleReplicate(conn, w, &wmu, replicationHeartbeatInterval)
 			return
 		case "SET":
 			// SET key value [EX seconds]
@@ -582,7 +583,7 @@ func (s *Server) releaseReplica() {
 // handleReplicate streams WAL entries to a replica that sent REPLICATE.
 // It first sends a snapshot of the current store, then streams live entries
 // until the connection is closed.
-func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex) {
+func (s *Server) handleReplicate(conn net.Conn, w *bufio.Writer, wmu *sync.Mutex, heartbeatInterval time.Duration) {
 	respond := func(msg string) error { return s.writeLine(conn, w, wmu, msg) }
 	if !s.reserveReplica() {
 		respond("-ERROR: replication connection limit reached")
@@ -647,6 +648,8 @@ sendSnapshot:
 	}
 
 	// Drain any entries that arrived during snapshot, then stream live ones.
+	heartbeat := time.NewTicker(heartbeatInterval)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case entry := <-ch:
@@ -654,6 +657,10 @@ sendSnapshot:
 				return
 			}
 			rm.Release(ch, len(entry))
+		case <-heartbeat.C:
+			if err := respond("!HEARTBEAT"); err != nil {
+				return
+			}
 		case <-stale:
 			return
 		case <-connClosed:

@@ -211,7 +211,7 @@ func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.handleReplicate(primary, bufio.NewWriter(primary), &sync.Mutex{})
+		srv.handleReplicate(primary, bufio.NewWriter(primary), &sync.Mutex{}, replicationHeartbeatInterval)
 	}()
 	line, err := bufio.NewReader(replica).ReadString('\n')
 	if err != nil || line != "+READY\n" {
@@ -228,6 +228,34 @@ func TestReplicationDisconnectsBlockedWriterOnOverflow(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("overflow did not interrupt the blocked replication write")
+	}
+}
+
+func TestReplicationSendsHeartbeatAfterSnapshot(t *testing.T) {
+	db, err := brisedb.NewBriseDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	primary, replica := net.Pipe()
+	srv := &Server{db: db}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleReplicate(primary, bufio.NewWriter(primary), &sync.Mutex{}, time.Millisecond)
+	}()
+	defer func() {
+		replica.Close()
+		<-done
+	}()
+	if err := replica.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(replica)
+	for _, want := range []string{"+READY\n", "!HEARTBEAT\n", "!HEARTBEAT\n"} {
+		if line, err := reader.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("replication line = %q, error = %v, want %q", line, err, want)
+		}
 	}
 }
 

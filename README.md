@@ -247,6 +247,8 @@ The primary captures keys and their volume addresses at the snapshot boundary, t
 
 Each replica can queue up to 4,096 live updates. Use `--tcp-max-replica-queue-bytes` on the primary to set the per-replica budget in bytes. Omitting the flag or passing `0` uses 64 MiB. The budget covers encoded payloads both in the queue and being sent. A single larger update is allowed when no other update is pending. Exceeding either limit disconnects the replica so it can resynchronize.
 
+The primary sends `!HEARTBEAT` every 15 seconds during the live stream after `+READY`. The first heartbeat activates a 60-second read-inactivity timeout in Go `ReplicaConn`, preserving compatibility with older primaries. Each socket read refreshes the deadline, including during large transfers. The read replica reconnects if the timeout expires. Python clients and older Go stream consumers skip the heartbeat.
+
 Python `ReplicaConn` receives the complete snapshot before returning from its constructor. It stages those records in a temporary file and delivers them before queued live updates, including when the snapshot contains more than 4,096 records. Close the connection to release any unconsumed snapshot file.
 
 Blob uploads are included in snapshots and live replication. The replication protocol sends UTF-8 values in `Value` and other bytes in the base64-encoded `Data` field. Replicas and stream consumers need `Data` support to apply binary entries.
