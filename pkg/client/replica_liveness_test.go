@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -274,5 +275,108 @@ func TestReplicaSnapshotIdleTimeoutRejectsNegativeBeforeDial(t *testing.T) {
 	_, err := DialReplicaWithOptions(context.Background(), "not a valid address", ReplicaOptions{SnapshotIdleTimeout: -time.Nanosecond}, func([]byte) error { return nil })
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "snapshot") || strings.Contains(strings.ToLower(err.Error()), "dial") {
 		t.Fatalf("error = %v, want snapshot timeout validation before dial", err)
+	}
+}
+
+func TestReplicaConnectTimeoutStalledTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "bounded", timeout: 100 * time.Millisecond},
+		{name: "disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			accepted := make(chan net.Conn, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err == nil {
+					accepted <- conn
+				}
+			}()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				rc, err := DialReplicaWithOptions(ctx, ln.Addr().String(), ReplicaOptions{ConnectTimeout: tc.timeout, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}, func([]byte) error { return nil })
+				if rc != nil {
+					rc.Close()
+				}
+				done <- err
+			}()
+			var conn net.Conn
+			select {
+			case conn = <-accepted:
+				defer conn.Close()
+			case <-time.After(2 * time.Second):
+				t.Fatal("connection was not accepted")
+			}
+			if tc.timeout == 0 {
+				select {
+				case err := <-done:
+					t.Fatalf("TLS handshake ended with timeout disabled: %v", err)
+				case <-time.After(300 * time.Millisecond):
+				}
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if tc.timeout == 0 {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("error = %v, want cancellation", err)
+					}
+				} else if !errors.Is(err, context.DeadlineExceeded) {
+					var netErr net.Error
+					if !errors.As(err, &netErr) || !netErr.Timeout() {
+						t.Fatalf("error = %v, want connect timeout", err)
+					}
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("TLS handshake did not stop")
+			}
+		})
+	}
+}
+
+func TestReplicaConnectTimeoutDoesNotLimitSnapshot(t *testing.T) {
+	addr, accepted := snapshotPrimary(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		rc, err := DialReplicaWithOptions(ctx, addr, ReplicaOptions{ConnectTimeout: 100 * time.Millisecond}, func([]byte) error { return nil })
+		if rc != nil {
+			rc.Close()
+		}
+		done <- err
+	}()
+	primary := acceptSnapshotPrimary(t, accepted)
+	select {
+	case err := <-done:
+		t.Fatalf("snapshot ended after connect timeout: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, err := io.WriteString(primary, "+READY\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("snapshot did not finish")
+	}
+}
+
+func TestReplicaConnectTimeoutRejectsNegativeBeforeDial(t *testing.T) {
+	_, err := DialReplicaWithOptions(context.Background(), "not a valid address", ReplicaOptions{ConnectTimeout: -time.Nanosecond}, func([]byte) error { return nil })
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "connect") || strings.Contains(strings.ToLower(err.Error()), "dial") {
+		t.Fatalf("error = %v, want connect timeout validation before dial", err)
 	}
 }

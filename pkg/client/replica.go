@@ -59,11 +59,15 @@ func DialReplicaWithToken(ctx context.Context, primaryAddr, token string, applyF
 type ReplicaOptions struct {
 	Token               string
 	TLSConfig           *tls.Config
+	ConnectTimeout      time.Duration // Maximum time for DNS, TCP, and TLS setup. Zero uses the caller's context.
 	SnapshotIdleTimeout time.Duration // Maximum wait for a snapshot socket read. Zero disables it.
 }
 
 // DialReplicaWithOptions applies the snapshot over the configured transport.
 func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts ReplicaOptions, applyFn func([]byte) error) (*ReplicaConn, error) {
+	if opts.ConnectTimeout < 0 {
+		return nil, fmt.Errorf("replica: connect timeout must be non-negative")
+	}
 	if opts.SnapshotIdleTimeout < 0 {
 		return nil, fmt.Errorf("replica: snapshot idle timeout must be non-negative")
 	}
@@ -75,7 +79,13 @@ func DialReplicaWithOptions(ctx context.Context, primaryAddr string, opts Replic
 		}
 		command = "REPLICATE " + token + "\n"
 	}
-	conn, err := dialTCP(ctx, primaryAddr, opts.TLSConfig)
+	dialCtx := ctx
+	cancelDial := func() {}
+	if opts.ConnectTimeout > 0 {
+		dialCtx, cancelDial = context.WithTimeout(ctx, opts.ConnectTimeout)
+	}
+	conn, err := dialTCP(dialCtx, primaryAddr, opts.TLSConfig)
+	cancelDial()
 	if err != nil {
 		return nil, fmt.Errorf("replica: dial %s: %w", primaryAddr, err)
 	}

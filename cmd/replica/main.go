@@ -34,6 +34,7 @@ func main() {
 	dataDir := flag.String("data", "replica-data", "replica database directory")
 	primaryTLS := flag.Bool("primary-tls", false, "connect to the primary over TLS")
 	primaryCA := flag.String("primary-ca", "", "PEM trust roots for primary TLS (implies --primary-tls)")
+	primaryConnectTimeout := flag.Duration("primary-connect-timeout", 15*time.Second, "maximum time to resolve and connect to the primary, including TLS (0 disables it)")
 	snapshotIdleTimeout := flag.Duration("snapshot-idle-timeout", 5*time.Minute, "maximum wait for a snapshot socket read (0 disables it)")
 	maxConnections := flag.Int("tcp-max-connections", 0, "maximum concurrent TCP connections (0 uses the default)")
 	maxCommandBytes := flag.Int("tcp-max-command-bytes", 0, "maximum TCP command bytes (0 uses the default)")
@@ -43,6 +44,10 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if *maxConnections < 0 || *maxCommandBytes < 0 {
 		logger.Error("TCP limits must be non-negative")
+		os.Exit(1)
+	}
+	if *primaryConnectTimeout < 0 {
+		logger.Error("primary connect timeout must be non-negative")
 		os.Exit(1)
 	}
 	if *snapshotIdleTimeout < 0 {
@@ -73,6 +78,7 @@ func main() {
 		primary: client.ReplicaOptions{
 			Token:               os.Getenv("BRISEDB_REPLICATION_TOKEN"),
 			TLSConfig:           upstreamTLS,
+			ConnectTimeout:      *primaryConnectTimeout,
 			SnapshotIdleTimeout: *snapshotIdleTimeout,
 		},
 	}
