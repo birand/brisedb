@@ -163,9 +163,8 @@ func (p *VolumePool) Write(data []byte) (NeedleAddr, error) {
 	return primaryAddr, nil
 }
 
-// WriteStream streams size bytes from r into the active volume group without
-// buffering the payload in RAM. When replication is enabled (>1 member), it
-// falls back to buffering via io.ReadAll so the data can be sent to all members.
+// WriteStream streams size bytes from r into a local volume. When remote
+// replication is enabled, it buffers the payload to send it to all members.
 func (p *VolumePool) WriteStream(r io.Reader, size int64) (NeedleAddr, error) {
 	if size < 0 || size > maxStreamPayloadSize {
 		return NeedleAddr{}, fmt.Errorf("invalid stream size %d", size)
@@ -174,12 +173,8 @@ func (p *VolumePool) WriteStream(r io.Reader, size int64) (NeedleAddr, error) {
 		return NeedleAddr{}, err
 	}
 	if !p.hasRemoteReplicas() {
-		p.mu.Lock()
-		_, err := p.getOrCreateGroup()
-		p.mu.Unlock()
-		if err != nil {
-			return NeedleAddr{}, err
-		}
+		// The local manager selects the volume independently of activeGroup.
+		// Creating a group here can persist an ID the upload never uses.
 		checksum := crc32.New(blobChecksumTable)
 		addr, err := p.local.WriteStream(io.TeeReader(r, checksum), size)
 		addr, err = p.finishLocalWrite(addr, err)

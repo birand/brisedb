@@ -166,6 +166,66 @@ func TestVolumePool_LocalWriteRead(t *testing.T) {
 	}
 }
 
+func TestVolumePool_LocalStreamsDoNotCreateGroups(t *testing.T) {
+	vm := newTestVM(t, 1) // Every successful append forces the next stream to rotate.
+	pool, err := newVolumePool(vm, nil, t.TempDir(), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type entry struct {
+		addr NeedleAddr
+		data string
+	}
+	var entries []entry
+	stream := func(data string) {
+		t.Helper()
+		addr, err := pool.WriteStream(bytes.NewBufferString(data), int64(len(data)))
+		if err != nil {
+			t.Fatalf("WriteStream: %v", err)
+		}
+		entries = append(entries, entry{addr, data})
+	}
+
+	initialGroups, initialNext := len(pool.registry), pool.nextID
+	stream("first")
+	stream("second")
+	if entries[0].addr.VolumeID == entries[1].addr.VolumeID {
+		t.Fatal("expected local volume rotation")
+	}
+	if len(pool.registry) != initialGroups || pool.nextID != initialNext || pool.activeGroup != nil {
+		t.Fatal("local streams changed the group registry")
+	}
+	if _, err := os.Stat(pool.registryPath); !os.IsNotExist(err) {
+		t.Fatalf("local streams created registry file: %v", err)
+	}
+
+	addr, err := pool.Write([]byte("ordinary"))
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	entries = append(entries, entry{addr, "ordinary"})
+	registry, err := os.ReadFile(pool.registryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, next, active := len(pool.registry), pool.nextID, pool.activeGroup
+	stream("after ordinary write")
+	if len(pool.registry) != groups || pool.nextID != next || pool.activeGroup != active {
+		t.Fatal("local stream changed group state after ordinary write")
+	}
+	after, err := os.ReadFile(pool.registryPath)
+	if err != nil || !bytes.Equal(after, registry) {
+		t.Fatalf("local stream changed registry file: %v", err)
+	}
+	for _, e := range entries {
+		got, err := pool.Read(e.addr)
+		if err != nil || string(got) != e.data {
+			t.Fatalf("Read(%+v) = %q, %v; want %q", e.addr, got, err, e.data)
+		}
+	}
+}
+
 func TestVolumePool_RemoteWriteRead(t *testing.T) {
 	ts, _ := newTestVolumeServer(t)
 	pool := newTestPool(t, 1, volumeserver.NewClient(ts.URL))

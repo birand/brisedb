@@ -381,32 +381,34 @@ brisedb-data/
 
 ## Benchmarks
 
-Measured on Apple M1, Go 1.24, local disk (`-benchtime=1s`).
+One run on Apple M1, macOS, Go 1.23.4, and local storage with the default `FsyncEverySec` mode (`-benchtime=1s`). The benchmarks call the embedded Go API. Throughput is calculated from `ns/op` and covers all workers in parallel benchmarks. Standalone writes queue their WAL entries for background flushing in this mode.
 
 ### Hot-path operations
 
 | Benchmark | ops/s | ns/op | allocs/op |
 |---|---|---|---|
-| Set (single key, WAL flush) | ~109 K | 9 221 | 7 |
-| Get (cache miss) | ~615 K | 1 624 | 3 |
-| Get (miss / not found) | ~42 M | 28 | 0 |
-| Delete | ~691 K | 1 482 | 3 |
-| SetBlob 1 KB | ~92 K | 13 028 | 10 |
-| SetBlob 64 KB | ~12 K | 104 181 | 10 |
-| SetBlob 1 MB | ~866 | 1 513 876 | 13 |
-| SetBlobStream 1 MB (zero-copy) | ~1 797 | 1 023 929 | — |
-| GetBlob 1 KB | ~427 K | 2 420 | 2 |
-| GetBlob 64 KB | ~149 K | 7 983 | 2 |
-| GetBlob 1 MB (cached) | ~1 M | 1 062 | 1 |
-| Transaction (1 key) | ~106 K | 11 221 | 19 |
-| Transaction (10 keys) | ~10 K | 103 723 | 104 |
-| Rollback | ~5 M | 231 | 6 |
-| HashIndex Set | ~280 K | 3 566 | 1 |
-| HashIndex Get | ~950 K | 1 059 | 1 |
-| HashIndex GetMiss | ~135 M | 7 | 0 |
-| Set (8 goroutines, WAL group-commit) | ~884 K | 9 036 | 7 |
-| Get (8 goroutines) | ~421 K | 2 369 | 3 |
-| Mixed 80%R/20%W (8 goroutines) | ~355 K | 2 816 | 5 |
+| Set (single key) | ~68.3 K | 14 641 | 8 |
+| Get (existing key) | ~645 K | 1 551 | 3 |
+| Get (missing key) | ~45.6 M | 21.91 | 0 |
+| Delete | ~1.52 M | 656.4 | 3 |
+| SetBlob 1 KiB | ~85.3 K | 11 720 | 8 |
+| SetBlob 64 KiB | ~9.23 K | 108 366 | 9 |
+| SetBlob 1 MiB | ~643 | 1 555 750 | 11 |
+| SetBlobStream 1 KiB | ~97.2 K | 10 292 | 11 |
+| SetBlobStream 1 MiB | ~1 654 | 604 506 | 11 |
+| GetBlob 1 KiB | ~554 K | 1 806 | 2 |
+| GetBlob 64 KiB | ~70.0 K | 14 279 | 2 |
+| GetBlob 1 MiB | ~4 708 | 212 409 | 4 |
+| GetBlob 1 MiB (cached) | ~1.02 M | 984.4 | 1 |
+| Transaction (1 key) | ~83.2 K | 12 015 | 25 |
+| Transaction (10 keys) | ~12.8 K | 78 410 | 79 |
+| Rollback | ~4.67 M | 214.2 | 6 |
+| HashIndex Set | ~292 K | 3 429 | 1 |
+| HashIndex Get | ~1.07 M | 937.0 | 1 |
+| HashIndex GetMiss | ~148 M | 6.772 | 0 |
+| WAL group commit (8 goroutines) | ~106 K | 9 421 | 8 |
+| Get (8 goroutines) | ~427 K | 2 343 | 3 |
+| Mixed 80% read / 20% write (8 goroutines) | ~425 K | 2 353 | 5 |
 
 ### ForEach / Compact — adaptive strategy
 
@@ -415,19 +417,17 @@ Measured on Apple M1, Go 1.24, local disk (`-benchtime=1s`).
 - **Small index (< 100 K keys):** sequential data-region scan → `map[string]latest` — fastest path, O(N) RAM.
 - **Large index (≥ 100 K keys):** bucket-chain traversal — O(max chain depth) RAM (a handful of strings), prevents OOM on large datasets.
 
-| Operation | Keys | Strategy | RAM | Speed |
+| Operation | Keys | Strategy | Allocated bytes/op | Time/op |
 |---|---|---|---|---|
-| ForEach | 1 K | sequential scan | 139 KB | 1.1 ms |
-| ForEach | 10 K | sequential scan | 1.1 MB | 10.7 ms |
-| ForEach | 100 K | bucket-chain | **1.5 MB** | **107 ms** |
-| Compact | 100 K | bucket-chain | **9.9 MB** | 943 ms |
-
-At 100 K keys the bucket-chain path uses 1.5 MB vs. 19.6 MB for the map-based approach (−92%), while also running faster (107 ms vs. 148 ms) because the pre-sized map avoids rehashing overhead at this scale.
+| ForEach | 1 K | sequential scan | 155 478 | 0.56 ms |
+| ForEach | 10 K | sequential scan | 1 235 400 | 5.62 ms |
+| ForEach | 100 K | bucket-chain | 1 516 108 | 59.86 ms |
+| Compact | 100 K | bucket-chain | 43 463 162 | 401.84 ms |
 
 Run benchmarks:
 
 ```bash
-go test ./pkg/brisedb/ -bench=. -benchtime=1s -benchmem
+go test ./pkg/brisedb -run '^$' -bench=. -benchtime=1s -benchmem
 ```
 
 ---

@@ -125,8 +125,10 @@ func BenchmarkSetBlobStream(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				s.SetBlobStream(fmt.Sprintf("blob:%d", i),
-					bytes.NewReader(payload), int64(tc.size), 0)
+				if err := s.SetBlobStream(fmt.Sprintf("blob:%d", i),
+					bytes.NewReader(payload), int64(tc.size), 0); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
